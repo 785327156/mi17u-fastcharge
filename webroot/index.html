@@ -1,0 +1,1031 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>温度伪装 · 充电提速</title>
+<style>
+:root{
+  --bg:#070a0f; --card:rgba(22,27,36,.72); --card-solid:#161b23;
+  --text:#e9f0f8; --text2:#93a1b1; --line:rgba(255,255,255,.085);
+  --accent:#38bdf8; --green:#34d399; --orange:#ffb340; --red:#ff453a;
+  --shadow:0 10px 30px rgba(0,0,0,.45); --radius:18px;
+  --glass:blur(22px) saturate(160%);
+}
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro SC","PingFang SC","Helvetica Neue",sans-serif;
+  background:
+    radial-gradient(1200px 620px at 50% -12%, rgba(56,189,248,.16) 0%, rgba(56,189,248,0) 62%),
+    radial-gradient(900px 520px at 100% 8%, rgba(139,92,246,.10) 0%, rgba(139,92,246,0) 55%),
+    var(--bg);
+  color:var(--text); min-height:100vh;
+  padding:env(safe-area-inset-top) 16px calc(env(safe-area-inset-bottom) + 24px);
+  font-size:15px; line-height:1.45; -webkit-font-smoothing:antialiased;
+  transition:background .3s,color .3s;
+  overflow-x:hidden;
+}
+.wrap{max-width:520px;margin:0 auto}
+
+/* 顶栏 */
+header{
+  padding:24px 4px 18px;display:flex;align-items:center;justify-content:space-between;
+}
+h1{font-size:26px;font-weight:700;letter-spacing:-.5px}
+.sub{font-size:13px;color:var(--text2);margin-top:2px}
+.pill{
+  font-size:12px;font-weight:600;padding:6px 12px;border-radius:100px;
+  background:var(--card);backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);
+  border:1px solid var(--line);display:flex;align-items:center;gap:6px;
+}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--text2)}
+.dot.on{background:var(--green);box-shadow:0 0 8px var(--green)}
+.dot.off{background:var(--red)}
+
+/* 卡片 */
+.card{
+  background:var(--card); backdrop-filter:var(--glass); -webkit-backdrop-filter:var(--glass);
+  border:1px solid var(--line); border-radius:var(--radius);
+  box-shadow:var(--shadow); padding:18px; margin-bottom:14px;
+  transition:transform .18s cubic-bezier(.4,0,.2,1),box-shadow .18s;
+  min-width:0;
+}
+.card:active{transform:scale(.985)}
+.card-title{
+  font-size:13px;font-weight:600;color:var(--text2);text-transform:uppercase;
+  letter-spacing:.5px;margin-bottom:14px;display:flex;align-items:center;gap:7px;
+}
+.card-title svg{width:15px;height:15px;opacity:.7}
+
+/* 大数字 */
+.hero{display:flex;align-items:baseline;gap:10px;margin-bottom:4px}
+.hero-num{font-size:46px;font-weight:700;letter-spacing:-2px;line-height:1;
+  font-variant-numeric:tabular-nums}
+.hero-unit{font-size:17px;font-weight:600;color:var(--text2)}
+.hero-hint{font-size:13px;color:var(--text2);margin-top:6px}
+
+/* 网格
+   注意：1fr 等价 minmax(auto,1fr)，最小宽度是内容的最小宽度，
+   窄屏下会被内容（如 "49.0℃"）撑破容器。必须用 minmax(0,1fr) 允许收缩。 */
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}
+.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px}
+.grid4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+@media(max-width:380px){.grid4{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}}
+.item{
+  background:var(--card-solid); border-radius:13px; padding:13px;
+  border:1px solid var(--line);
+  min-width:0; overflow:hidden;
+}
+.item .k{font-size:11.5px;color:var(--text2);margin-bottom:5px;font-weight:500;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item .v{font-size:19px;font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:-.3px;
+  white-space:nowrap}
+.item .v small{font-size:12px;font-weight:500;color:var(--text2);margin-left:2px}
+
+/* CPU 各核：auto-fit + minmax 保证永不撑破容器，窄屏自动降列 */
+#cpuGrid{
+  display:grid;
+  grid-template-columns:repeat(auto-fit, minmax(68px, 1fr));
+  gap:8px;
+}
+#cpuGrid .item{
+  padding:9px 4px; text-align:center;
+  min-width:0; overflow:hidden;
+}
+#cpuGrid .k{font-size:10.5px;margin-bottom:4px;letter-spacing:0;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#cpuGrid .v{font-size:15px;letter-spacing:-.5px;white-space:nowrap}
+#cpuGrid .v small{font-size:10px;margin-left:0}
+.v.green{color:var(--green)} .v.orange{color:var(--orange)} .v.red{color:var(--red)} .v.accent{color:var(--accent)}
+
+/* CPU 各核：按温度暖度着色 */
+.item.t-cool{background:rgba(48,209,88,.07);border-color:rgba(48,209,88,.20)}
+.item.t-warm{background:rgba(255,159,10,.09);border-color:rgba(255,159,10,.22)}
+.item.t-hot{background:rgba(255,59,48,.10);border-color:rgba(255,59,48,.26)}
+
+/* 温度墙滑条 */
+.wall-row{display:flex;align-items:center;gap:12px;margin-top:12px}
+.wall-row .k{font-size:12px;color:var(--text2);font-weight:500;white-space:nowrap;flex-shrink:0}
+.wall-slider-wrap{flex:1;min-width:0;display:flex;align-items:center;gap:11px}
+.wall-slider-wrap input[type=range]{
+  flex:1;min-width:0; -webkit-appearance:none; appearance:none; height:5px; border-radius:3px;
+  background:var(--line); outline:none;
+}
+.wall-slider-wrap input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none; appearance:none; width:19px; height:19px; border-radius:50%;
+  background:var(--accent); box-shadow:0 2px 8px rgba(10,132,255,.40); cursor:pointer;
+}
+.wall-val{font-size:15px;font-weight:650;font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0;min-width:42px;text-align:right}
+.wall-val b{color:var(--accent)}
+
+/* 进度条 */
+.bar{height:6px;background:var(--line);border-radius:100px;overflow:hidden;margin-top:10px}
+.bar-fill{height:100%;border-radius:100px;background:linear-gradient(90deg,var(--accent),#5ac8fa);
+  transition:width .5s cubic-bezier(.4,0,.2,1)}
+
+/* 开关列表 */
+.row{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:13px 0;border-bottom:1px solid var(--line);
+}
+.row:last-child{border-bottom:none;padding-bottom:0}
+.row:first-of-type{padding-top:0}
+.row-l{display:flex;align-items:center;gap:11px;flex:1;min-width:0}
+.row-ico{
+  width:34px;height:34px;border-radius:9px;display:flex;align-items:center;justify-content:center;
+  flex-shrink:0;background:var(--line);
+}
+.row-ico svg{width:17px;height:17px}
+.row-t{font-size:14.5px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row-d{font-size:11.5px;color:var(--text2);margin-top:1px}
+
+/* 按钮 */
+.btns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px;margin-bottom:14px}
+.btn{
+  padding:15px;border-radius:15px;border:none;font-size:15px;font-weight:600;
+  font-family:inherit;cursor:pointer;transition:all .16s;
+  display:flex;align-items:center;justify-content:center;gap:7px;
+}
+.btn:active{transform:scale(.96)}
+.btn-primary{background:var(--accent);color:#fff;box-shadow:0 4px 14px rgba(10,132,255,.3)}
+.btn-danger{background:var(--red);color:#fff;box-shadow:0 4px 14px rgba(255,59,48,.25)}
+.btn-ghost{background:var(--card-solid);color:var(--text);border:1px solid var(--line)}
+.btn svg{width:17px;height:17px}
+
+/* 日志 */
+.log-box{
+  background:var(--card-solid); border:1px solid var(--line); border-radius:13px;
+  padding:13px; max-height:300px; overflow-y:auto;
+  font-family:ui-monospace,"SF Mono",Menlo,monospace; font-size:11.5px; line-height:1.65;
+  color:var(--text2); white-space:pre-wrap; word-break:break-all;
+}
+.log-box::-webkit-scrollbar{width:4px}
+.log-box::-webkit-scrollbar-thumb{background:var(--line);border-radius:10px}
+.log-line{padding:1px 0}
+.log-line.hl{color:var(--accent)}
+
+/* 底部 */
+footer{text-align:center;font-size:11.5px;color:var(--text2);padding:14px 0 4px;opacity:.7}
+
+/* ===== Tab 切换 ===== */
+@media(prefers-color-scheme:dark){
+  }
+.panel{display:none}
+.panel.active{display:block;animation:fd .26s ease}
+
+/* ===== 亮度滑条 ===== */
+.slider::-webkit-slider-runnable-track{
+  height:8px;border-radius:100px;
+  background:linear-gradient(90deg,var(--accent) 0%,var(--accent) var(--fill,50%),var(--line) var(--fill,50%),var(--line) 100%);
+}
+.slider::-webkit-slider-thumb{
+  -webkit-appearance:none;appearance:none;width:26px;height:26px;border-radius:50%;
+  background:#fff;border:1px solid rgba(0,0,0,.08);margin-top:-9px;
+  box-shadow:0 2px 8px rgba(0,0,0,.2);transition:transform .12s;
+}
+.slider:active::-webkit-slider-thumb{transform:scale(1.12)}
+
+/* 亮度预设按钮 */
+.presets{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:14px}
+.preset{
+  padding:11px 4px;border-radius:12px;border:1px solid var(--line);
+  background:var(--card-solid);font-family:inherit;font-size:12.5px;font-weight:600;
+  color:var(--text);cursor:pointer;transition:all .16s;
+}
+.preset:active{transform:scale(.95)}
+.preset.cur{border-color:var(--accent);color:var(--accent)}
+
+/* 开关（自动亮度） */
+.switch{
+  position:relative;width:50px;height:30px;border-radius:100px;flex-shrink:0;
+  background:var(--line);border:none;cursor:pointer;transition:background .22s;
+  padding:0;
+}
+.switch::after{
+  content:'';position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;
+  background:#fff;box-shadow:0 2px 5px rgba(0,0,0,.2);transition:transform .22s cubic-bezier(.4,0,.2,1);
+}
+.switch.on{background:var(--green)}
+.switch.on::after{transform:translateX(20px)}
+
+/* 加载动画 */
+.spin{animation:sp .9s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+.fade{animation:fd .28s ease}
+@keyframes fd{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+
+/* toast */
+#toast{
+  position:fixed;bottom:calc(env(safe-area-inset-bottom) + 26px);left:50%;
+  transform:translateX(-50%) translateY(80px);
+  background:var(--text);color:var(--bg);padding:11px 20px;border-radius:100px;
+  font-size:13.5px;font-weight:550;opacity:0;transition:all .28s cubic-bezier(.4,0,.2,1);
+  pointer-events:none;z-index:999;box-shadow:0 6px 24px rgba(0,0,0,.25);
+}
+#toast.show{transform:translateX(-50%) translateY(0);opacity:1}
+#chart{border-radius:14px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),inset 0 -12px 26px rgba(0,0,0,.08),0 6px 16px rgba(0,0,0,.06)}
+/* ===== 曲线卡片：深色霓虹仪表盘 ===== */
+#chartCard{background:linear-gradient(160deg,#0d1117 0%,#111823 55%,#0a0e15 100%);
+  border:1px solid rgba(255,255,255,.07);
+  box-shadow:0 12px 34px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.06)}
+#chartCard .card-title{color:rgba(255,255,255,.85)}
+#chartCard .card-title svg{stroke:#7dd3fc}
+#chartCard .k{color:rgba(255,255,255,.48)}
+#chartCard .v{color:#fff}
+#chartCard .v.accent{color:#7dd3fc}
+#chartCard .v.orange{color:#ffb340}
+#chartCard .v.green{color:#4ade80}
+#chartCard .hero-hint{color:rgba(255,255,255,.42)}
+#chartCard .pill{background:rgba(125,211,252,.14);color:#9fe0ff;border-color:rgba(125,211,252,.25)}
+#chart{border-radius:12px;background:#080b11;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.07),inset 0 -22px 34px rgba(0,0,0,.55)}
+
+/* ===== v1.6.3 深色科技感收尾 ===== */
+h1{
+  background:linear-gradient(92deg,#7dd3fc 0%,#a5b4fc 48%,#f0abfc 100%);
+  -webkit-background-clip:text; background-clip:text;
+  color:transparent; -webkit-text-fill-color:transparent;
+  filter:drop-shadow(0 2px 10px rgba(56,189,248,.25));
+}
+.sub{color:rgba(147,161,177,.92);letter-spacing:.2px}
+header .pill{
+  background:linear-gradient(180deg,rgba(56,189,248,.20),rgba(56,189,248,.05));
+  border:1px solid rgba(56,189,248,.30); color:#bfe6ff;
+}
+.card{position:relative;overflow:hidden}
+.card::before{
+  content:'';position:absolute;left:0;right:0;top:0;height:1px;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.16),transparent);
+  pointer-events:none;
+}
+.card-title svg{color:#7dd3fc}
+.hero-num{
+  background:linear-gradient(180deg,#ffffff 0%,#a8d8ff 100%);
+  -webkit-background-clip:text; background-clip:text;
+  color:transparent; -webkit-text-fill-color:transparent;
+}
+.btn-primary{
+  background:linear-gradient(135deg,#38bdf8 0%,#6366f1 100%);
+  box-shadow:0 6px 20px rgba(56,189,248,.30);
+}
+.btn-ghost{border-color:rgba(255,255,255,.12)}
+.bar-fill{background:linear-gradient(90deg,#38bdf8,#a78bfa)}
+.log-box::-webkit-scrollbar-thumb{background:rgba(125,211,252,.35)}
+footer{color:rgba(147,161,177,.55)}
+.pill{box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+
+/* ================= v4.0 视觉升级（覆盖层） ================= */
+:root{
+  --bg:#04070b; --card:rgba(255,255,255,.032); --card-solid:#0e141c;
+  --text:#eaf2fb; --text2:#8aa0b6; --line:rgba(255,255,255,.075);
+  --accent:#4cc2ff; --green:#3ee9a4; --orange:#ffb648; --red:#ff5d52;
+  --shadow:0 24px 60px -22px rgba(0,0,0,.85); --radius:22px;
+}
+body{
+  background:
+    radial-gradient(900px 520px at 12% -8%, rgba(76,194,255,.20), transparent 62%),
+    radial-gradient(720px 520px at 92% 2%, rgba(160,110,255,.16), transparent 64%),
+    radial-gradient(620px 420px at 50% 112%, rgba(62,233,164,.07), transparent 62%),
+    #04070b;
+  letter-spacing:.01em;
+}
+.wrap{max-width:560px}
+header{padding:26px 4px 18px}
+h1{font-size:27px;letter-spacing:-.6px}
+.sub{font-size:12.5px;letter-spacing:.3px;color:rgba(138,160,182,.9)}
+.card{
+  position:relative;
+  background:linear-gradient(180deg, rgba(255,255,255,.048), rgba(255,255,255,.014));
+  border:1px solid rgba(255,255,255,.075);
+  border-radius:var(--radius);
+  box-shadow:0 1px 0 rgba(255,255,255,.05) inset, 0 26px 60px -34px rgba(0,0,0,.95);
+  backdrop-filter:blur(24px) saturate(150%);
+  -webkit-backdrop-filter:blur(24px) saturate(150%);
+  padding:20px; margin-bottom:16px;
+}
+.card::after{
+  content:'';position:absolute;left:14px;right:14px;top:0;height:1px;
+  background:linear-gradient(90deg,transparent,rgba(76,194,255,.5),rgba(160,110,255,.4),transparent);
+  pointer-events:none;
+}
+.card-title{font-size:11px;letter-spacing:1.35px;color:rgba(138,160,182,.88);margin-bottom:16px;gap:8px}
+.card-title svg{width:14px;height:14px;color:var(--accent)}
+.item .k{font-size:11.5px;letter-spacing:.4px;color:rgba(138,160,182,.86)}
+.item .v{font-size:19px;font-weight:650;font-variant-numeric:tabular-nums}
+.hero-num{font-size:46px;letter-spacing:-1px;font-variant-numeric:tabular-nums}
+.pill{background:rgba(76,194,255,.10);border:1px solid rgba(76,194,255,.26);color:#bfe6ff;
+  box-shadow:0 0 20px -6px rgba(76,194,255,.6)}
+.dot.on{box-shadow:0 0 10px var(--green),0 0 22px rgba(62,233,164,.45)}
+.log-box{background:rgba(4,8,12,.85);border-color:rgba(255,255,255,.06);border-radius:16px}
+.bar{height:7px;background:rgba(255,255,255,.06)}
+.btn{border-radius:16px;font-weight:650;letter-spacing:.2px}
+
+/* 状态舱 */
+.dock{
+  position:relative;display:flex;gap:16px;align-items:center;
+  padding:18px 20px;margin:2px 0 18px;border-radius:24px;
+  background:linear-gradient(135deg, rgba(76,194,255,.11), rgba(160,110,255,.07) 55%, rgba(255,255,255,.02));
+  border:1px solid rgba(120,190,255,.18);
+  box-shadow:0 26px 60px -30px rgba(30,120,220,.6), inset 0 1px 0 rgba(255,255,255,.10);
+  backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);
+  overflow:hidden;
+}
+.dock::before{content:'';position:absolute;left:-10%;right:-10%;top:-60%;height:150%;
+  background:radial-gradient(60% 100% at 22% 0%, rgba(76,194,255,.22), transparent 70%);
+  pointer-events:none}
+.dock-main{display:flex;flex-direction:column;justify-content:center;min-width:0;position:relative}
+.dock-k{font-size:10.5px;letter-spacing:1.3px;color:rgba(138,160,182,.9);text-transform:uppercase}
+.dock-v{font-size:44px;font-weight:700;line-height:1.04;font-variant-numeric:tabular-nums;
+  background:linear-gradient(180deg,#ffffff 0%,#7fd4ff 100%);
+  -webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent}
+.dock-v i{font-size:15px;font-style:normal;margin-left:3px;color:rgba(138,160,182,.9);-webkit-text-fill-color:rgba(138,160,182,.9)}
+.dock-side{display:flex;gap:9px;margin-left:auto;align-items:center;position:relative}
+.dock-cell{min-width:62px;padding:8px 10px;border-radius:14px;background:rgba(255,255,255,.045);
+  border:1px solid rgba(255,255,255,.07);display:flex;flex-direction:column;gap:2px}
+.dock-cell span{font-size:10px;letter-spacing:.6px;color:rgba(138,160,182,.85)}
+.dock-cell b{font-size:15px;font-weight:650;font-variant-numeric:tabular-nums;color:#eaf6ff}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>温度伪装</h1>
+      <div class="sub">充电提速 · HyperOS</div>
+    </div>
+    <div class="pill"><span class="dot" id="dot"></span><span id="pillText">连接中</span></div>
+  </header>
+
+  <!-- 状态舱 -->
+  <div class="dock">
+    <div class="dock-main">
+      <div class="dock-k">电池温度</div>
+      <div class="dock-v"><span id="dockTemp">--</span><i>℃</i></div>
+    </div>
+    <div class="dock-side">
+      <div class="dock-cell"><span>功率</span><b id="dockPower">--</b></div>
+      <div class="dock-cell"><span>上限</span><b id="dockLimit">--</b></div>
+      <div class="dock-cell"><span>SOC</span><b id="dockSoc">--</b></div>
+    </div>
+  </div>
+
+
+  <!-- ==================== 充电面板 ==================== -->
+  <div class="panel active" id="panelMain">
+
+  <div class="card fade" id="powerCard">
+    <div class="card-title">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h8l-1 8 10-12h-8l1-8z"/></svg>
+      实时充电功率
+    </div>
+    <div class="hero">
+      <div class="hero-num" id="power">--</div>
+      <div class="hero-unit">W</div>
+    </div>
+    <div class="hero-hint" id="powerHint">等待数据…</div>
+    <div class="grid" style="margin-top:16px">
+      <div class="item">
+        <div class="k">电池电压</div>
+        <div class="v" id="batV">--<small>V</small></div>
+      </div>
+      <div class="item">
+        <div class="k">电池电流</div>
+        <div class="v" id="batI">--<small>mA</small></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 温度对比 -->
+  <div class="card fade">
+    <div class="card-title">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 14.76V3.5a2.5 2.5 0 00-5 0v11.26a4.5 4.5 0 105 0z"/></svg>
+      温度（真实）
+    </div>
+    <div class="grid">
+      <div class="item"><div class="k">CPU（最高核）</div><div class="v orange" id="cpuReal">--</div></div>
+      <div class="item"><div class="k">GPU</div><div class="v orange" id="gpuReal">--</div></div>
+      <div class="item"><div class="k">电池</div><div class="v orange" id="battReal">--</div></div>
+      <div class="item"><div class="k">策略通道温度</div><div class="v green" id="policyTemp">--</div></div>
+      <div class="item"><div class="k">虚拟温控</div><div class="v accent" id="vtempVal">--</div></div>
+      <div class="item"><div class="k">充电口</div><div class="v orange" id="chgReal">--</div></div>
+    </div>
+    <div class="hero-hint" style="margin-top:12px;font-size:12px">
+      <span class="orange">橙色=真实温度</span>　<span class="green">绿色=系统读到的伪装值</span>
+    </div>
+  </div>
+
+  <!-- CPU 各核温度 -->
+  <div class="card fade">
+    <div class="card-title">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2m6-2v2M9 20v2m6-2v2M2 9h2m-2 6h2M20 9h2m-2 6h2"/></svg>
+      CPU 各核温度
+      <span style="flex:1"></span>
+      <span class="hero-hint" style="font-size:11.5px;margin:0">最高 <b id="cpuMax" style="color:var(--orange)">--</b></span>
+    </div>
+    <div class="grid4" id="cpuGrid">
+      <div class="item"><div class="k">核心 0</div><div class="v" id="cpu0">--</div></div>
+      <div class="item"><div class="k">核心 1</div><div class="v" id="cpu1">--</div></div>
+      <div class="item"><div class="k">核心 2</div><div class="v" id="cpu2">--</div></div>
+      <div class="item"><div class="k">核心 3</div><div class="v" id="cpu3">--</div></div>
+      <div class="item"><div class="k">核心 4</div><div class="v" id="cpu4">--</div></div>
+      <div class="item"><div class="k">核心 5</div><div class="v" id="cpu5">--</div></div>
+      <div class="item"><div class="k">核心 6</div><div class="v" id="cpu6">--</div></div>
+      <div class="item"><div class="k">核心 7</div><div class="v" id="cpu7">--</div></div>
+    </div>
+    <div class="hero-hint" style="margin-top:10px;font-size:12px">
+      温度越高底色越暖，超过 51℃ 标红
+    </div>
+  </div>
+
+  <!-- 充电曲线（v1.5.7） -->
+  <div class="card fade" id="chartCard">
+    <div class="card-title">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 17l5-5 4 3 6-7 3 3"/><path d="M3 21h18"/></svg>
+      充电曲线
+      <span style="flex:1"></span>
+      <span class="pill" style="font-size:11.5px" id="chartPill">--</span>
+    </div>
+    <div class="grid3" style="margin-bottom:10px">
+      <div class="item"><div class="k">峰值电流</div><div class="v accent" id="chIk">--</div></div>
+      <div class="item"><div class="k">峰值温度</div><div class="v orange" id="chTk">--</div></div>
+      <div class="item"><div class="k">SOC 变化</div><div class="v green" id="chSk">--</div></div>
+    </div>
+    <canvas id="chart" style="width:100%;height:150px;display:block"></canvas>
+    <div class="hero-hint" style="margin-top:8px;font-size:11.5px">
+      橙 = 真实 NTC 温度 · 蓝 = 充电电流 · 绿虚线 = SOC<br>
+      红虚线 = 温度墙阈值 · 底部色带 = 限流档位（绿 不干预 / 橙 1~3 档 / 红 4 档以上）
+    </div>
+  </div>
+
+  <!-- 充电温度墙 -->
+  <div class="card fade" id="wallCard">
+    <div class="card-title">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l9 4v6c0 5.25-3.75 10-9 10S3 17.25 3 12V6l9-4z"/></svg>
+      充电温度墙
+      <span style="flex:1"></span>
+      <span class="pill" style="font-size:11.5px" id="wallPill">--</span>
+    </div>
+    <div class="row" style="margin-bottom:4px">
+      <div class="row-l">
+        <div>
+          <div class="row-t">电池到阈值就限制充电电流</div>
+          <div class="row-d" id="wallDesc">未到阈值时不干预</div>
+        </div>
+      </div>
+      <button class="switch" id="wallSwitch" onclick="toggleWall()"></button>
+    </div>
+    <div class="wall-row">
+      <div class="k">触发温度</div>
+      <div class="wall-slider-wrap">
+        <div class="wall-val" style="min-width:0"><b id="wallVal">52.0</b>℃
+          <span style="color:var(--muted);font-size:12px;font-weight:400">· 固定</span></div>
+      </div>
+    </div>
+    <div class="grid" style="margin-top:14px">
+      <div class="item">
+        <div class="k">当前电池真实温度</div>
+        <div class="v orange" id="wallBatt">--<small>℃</small></div>
+      </div>
+      <div class="item">
+        <div class="k">充电电流上限</div>
+        <div class="v" id="wallCurr">--</div>
+      </div>
+    </div>
+    <div class="hero-hint" style="margin-top:10px;font-size:12px" id="wallState">
+      阈值以下全速充电，超过后按档位递减
+    </div>
+  </div>
+
+  <!-- 电池 -->
+  <div class="card fade">
+    <div class="card-title">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 11v2"/></svg>
+      电池
+    </div>
+    <div class="hero" style="margin-bottom:8px">
+      <div class="hero-num" id="cap" style="font-size:38px">--</div>
+      <div class="hero-unit">%</div>
+      <div style="flex:1"></div>
+      <div class="pill" style="font-size:11.5px" id="statusPill">--</div>
+    </div>
+    <div class="bar"><div class="bar-fill" id="capBar" style="width:0%"></div></div>
+  </div>
+
+  <!-- 操作 -->
+  <div class="btns" style="grid-template-columns:1fr">
+    <button class="btn btn-ghost" onclick="act('restore')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
+      清理历史温度挂载
+    </button>
+  </div>
+
+  <!-- 守护进程 -->
+  <div class="card fade">
+    <div class="card-title">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v6m0 10v6M4.2 4.2l4.3 4.3m7 7l4.3 4.3M1 12h6m10 0h6"/></svg>
+      守护进程
+    </div>
+    <div class="row">
+      <div class="row-l">
+        <div class="row-ico" id="daemonIco">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4m0 12v4M4.9 4.9l2.8 2.8m8.6 8.6l2.8 2.8M2 12h4m12 0h4"/></svg>
+        </div>
+        <div>
+          <div class="row-t">运行状态</div>
+          <div class="row-d" id="daemonDesc">检查中…</div>
+        </div>
+      </div>
+      <div class="pill" style="font-size:11.5px" id="daemonPill">--</div>
+    </div>
+  </div>
+
+  <!-- 日志 -->
+  <div class="card fade">
+    <div class="card-title">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
+      运行日志
+      <span style="flex:1"></span>
+      <button onclick="loadLog()" style="background:none;border:none;color:var(--accent);font-size:12px;font-weight:600;cursor:pointer;font-family:inherit">刷新</button>
+    </div>
+    <div class="log-box" id="logBox">加载中…</div>
+  </div>
+
+  </div><!-- /panelMain -->
+  <footer>温度伪装 + 充电提速 v1.5.9 · 雨色 / Nexo</footer>
+</div>
+
+<div id="toast"></div>
+
+<script>
+/* ============================================================
+ * KernelSU WebUI 桥接
+ * 官方签名（ksu-next-webui-api）：
+ *   ksu.exec(cmd)                  -> 同步返回 String(stdout)
+ *   ksu.exec(cmd, callbackName)    -> 异步，回调 (exitCode, stdout, stderr)
+ *   ksu.exec(cmd, optsJson, cbName)-> opts 含 cwd / env
+ * 关键：本脚本内绝对不能再声明名为 ksu 的变量，
+ *       否则会遮蔽 KSU 注入的全局 window.ksu。
+ * ============================================================ */
+function toast(msg){
+  const t = document.getElementById('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(()=>t.classList.remove('show'), 1800);
+}
+
+// 取得注入的 ksu 对象（兼容注入到顶层 window 的情况）
+// 注意：注入时机可能晚于本脚本执行，因此必须惰性获取，不能只在启动时取一次
+function getKsu(){
+  try { if (window.ksu && typeof window.ksu.exec === 'function') return window.ksu; } catch(e){}
+  try {
+    const t = window.top;
+    if (t && t !== window && t.ksu && typeof t.ksu.exec === 'function') return t.ksu;
+  } catch(e){}
+  try { if (window.ksud && typeof window.ksud.exec === 'function') return window.ksud; } catch(e){}
+  return null;
+}
+let HAS_KSU = getKsu() !== null;
+
+// 把任意返回形态归一成 stdout 字符串
+function toStr(r){
+  if (r == null) return '';
+  if (typeof r === 'string') return r;
+  if (typeof r.stdout === 'string') return r.stdout;
+  if (Array.isArray(r)) return (typeof r[0] === 'string' ? r[0] : '') || '';
+  if (typeof r === 'object') { try { return JSON.stringify(r); } catch(e){ return ''; } }
+  return String(r);
+}
+
+// 统一执行入口：每次调用都重新取，避免注入时序问题
+// 调用点可继续写 await sh(...)（await 非 Promise 值合法）
+function sh(cmd){
+  const k = getKsu();
+  if (!k) { HAS_KSU = false; return ''; }
+  HAS_KSU = true;
+  try {
+    return toStr(k.exec(cmd));
+  } catch(e) {
+    console.error('[webui] exec fail:', cmd, e);
+    return '';
+  }
+}
+
+const BIN = '/data/adb/modules/temp_charge_boost/bin/temp_charge_boost';
+
+// ============ 充电曲线（v1.5.7）============
+let CH_LAST = 0;
+
+function drawChart(rows){
+  const c = document.getElementById('chart');
+  if (!c) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 320, h = c.clientHeight || 150;
+  c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  const g = c.getContext('2d');
+  if (!g) return;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  // 底盘：竖向渐变，做出“有厚度”的投影面
+  const bg = g.createLinearGradient(0, 0, 0, h);
+  bg.addColorStop(0, '#0a0e15');
+  bg.addColorStop(.55, '#0e141d');
+  bg.addColorStop(1, '#070a10');
+  g.fillStyle = bg; g.fillRect(0, 0, w, h);
+
+  const now = Math.floor(Date.now() / 1000);
+  const win = (rows || []).filter(function(r){
+    return r && r.length >= 5 && (now - r[0]) <= 600 && r[0] <= now + 5;
+  });
+  const pill = document.getElementById('chartPill');
+  if (win.length < 2){
+    if (pill){ pill.textContent = '采样中'; pill.style.color = 'var(--muted)'; }
+    g.fillStyle = 'rgba(255,255,255,.45)';
+    g.font = '12px -apple-system,sans-serif';
+    g.fillText('至少需要 2 个采样点（每 10 秒一个）', 12, h / 2);
+    return;
+  }
+  if (pill){ pill.textContent = win.length + ' 点'; pill.style.color = 'var(--text2)'; }
+
+  const t0 = win[0][0], t1 = win[win.length - 1][0];
+  const span = Math.max(1, t1 - t0);
+  const X = function(ts){ return 6 + (ts - t0) / span * (w - 12); };
+  const temps = win.map(function(r){ return r[3] / 1000; });
+  const amp   = win.map(function(r){ return Math.abs(r[2]) / 1e6; });
+  const socs  = win.map(function(r){ return r[1]; });
+
+  const tMin = 30, tMax = 60;
+  const aMax = Math.max(2, Math.ceil(Math.max.apply(null, amp) * 1.2));
+  const Yt = function(v){ return h - 10 - (Math.min(tMax, Math.max(tMin, v)) - tMin) / (tMax - tMin) * (h - 22); };
+  const Ya = function(v){ return h - 10 - v / aMax * (h - 22); };
+  const Ys = function(v){ return h - 10 - (v / 100) * (h - 22) * 0.45; };
+
+  // 透视网格：越往下越亮、越密
+  for (let i = 0; i <= 4; i++){
+    const t = i / 4;
+    const y = 6 + (h - 16) * Math.pow(t, 0.82);
+    g.strokeStyle = 'rgba(140,190,255,' + (0.06 + 0.12 * t) + ')';
+    g.lineWidth = 1;
+    g.beginPath(); g.moveTo(6, y); g.lineTo(w - 6, y); g.stroke();
+  }
+
+  const wc = (typeof WALL !== 'undefined' && WALL.c > 0) ? WALL.c : 51;
+  const yWall = Yt(wc);
+
+  // 超阈值时段：底部浓、顶部淡的红色柱影
+  let bandOpen = false, bx0 = 0;
+  for (let i = 0; i < win.length; i++){
+    const over = temps[i] >= wc;
+    if (over && !bandOpen){ bx0 = X(win[i][0]); bandOpen = true; }
+    if ((!over || i === win.length - 1) && bandOpen){
+      const bx1 = X(win[i][0]);
+      const grd = g.createLinearGradient(0, 6, 0, yWall);
+      grd.addColorStop(0, 'rgba(255,69,58,.06)');
+      grd.addColorStop(1, 'rgba(255,69,58,.30)');
+      g.fillStyle = grd;
+      g.fillRect(bx0, 6, Math.max(1, bx1 - bx0), Math.max(0, yWall - 6));
+      bandOpen = false;
+    }
+  }
+
+  // 温度面积：渐变“山体”
+  g.beginPath();
+  for (let i = 0; i < win.length; i++){
+    const x = X(win[i][0]), y = Yt(temps[i]);
+    if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+  }
+  g.lineTo(X(win[win.length - 1][0]), h - 6);
+  g.lineTo(X(win[0][0]), h - 6);
+  g.closePath();
+  const fillT = g.createLinearGradient(0, Yt(tMax), 0, h);
+  fillT.addColorStop(0, 'rgba(255,149,0,.34)');
+  fillT.addColorStop(.55, 'rgba(255,149,0,.10)');
+  fillT.addColorStop(1, 'rgba(255,149,0,.01)');
+  g.fillStyle = fillT; g.fill();
+
+  function poly(vals, Y, color, width, dash, glow){
+    g.save();
+    if (glow){ g.shadowColor = color; g.shadowBlur = glow; }
+    g.strokeStyle = color; g.lineWidth = width; g.lineJoin = 'round'; g.lineCap = 'round';
+    g.setLineDash(dash || []);
+    g.beginPath();
+    for (let i = 0; i < win.length; i++){
+      const x = X(win[i][0]), y = Y(vals[i]);
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    }
+    g.stroke();
+    g.restore();
+  }
+
+  poly(socs, Ys, 'rgba(52,211,153,.85)', 1.5, [3, 3], 4);
+  poly(temps, Yt, '#ff9500', 2.6, null, 16);
+  poly(amp, Ya, '#38bdf8', 2.6, null, 14);
+
+  // 温度线顶部高光，制造立体浮起感
+  g.save();
+  g.strokeStyle = 'rgba(255,255,255,.72)';
+  g.lineWidth = 1;
+  g.beginPath();
+  for (let i = 0; i < win.length; i++){
+    const x = X(win[i][0]), y = Yt(temps[i]) - 1.2;
+    if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+  }
+  g.stroke();
+  g.restore();
+
+  // 阈值线（带光晕）
+  g.save();
+  g.shadowColor = 'rgba(255,69,58,.95)'; g.shadowBlur = 10;
+  g.strokeStyle = 'rgba(255,90,80,.9)'; g.lineWidth = 1.6; g.setLineDash([5, 4]);
+  g.beginPath(); g.moveTo(6, yWall); g.lineTo(w - 6, yWall); g.stroke();
+  g.restore();
+  g.fillStyle = 'rgba(255,120,110,.95)';
+  g.font = '10px -apple-system,sans-serif';
+  g.fillText(wc + '℃ 闸', w - 46, Math.max(10, yWall - 3));
+
+  // 档位色带：渐变 + 顶部高光，做成 3D 条带
+  const bh = 5, by = h - bh;
+  for (let i = 1; i < win.length; i++){
+    const bt = temps[i];
+    const tier = bt < wc ? 0 : Math.min(9, 1 + Math.floor((bt - wc) / 0.6));
+    const col = tier === 0 ? '52,211,153' : (tier <= 3 ? '255,179,64' : '255,69,58');
+    const x1 = X(win[i-1][0]), x2 = X(win[i][0]), bw = Math.max(1, x2 - x1);
+    g.fillStyle = 'rgba(255,255,255,.05)';
+    g.fillRect(x1, by, bw, bh);
+    const gb = g.createLinearGradient(0, by, 0, h);
+    gb.addColorStop(0, 'rgba(' + col + ',1)');
+    gb.addColorStop(1, 'rgba(' + col + ',.45)');
+    g.fillStyle = gb;
+    g.fillRect(x1, by, bw, bh - 1);
+    g.fillStyle = 'rgba(255,255,255,.65)';
+    g.fillRect(x1, by, bw, 1);
+  }
+
+  const ik = Math.max.apply(null, amp);
+  const tk = Math.max.apply(null, temps);
+  const dS = socs[socs.length - 1] - socs[0];
+  const e1 = document.getElementById('chIk'), e2 = document.getElementById('chTk'), e3 = document.getElementById('chSk');
+  if (e1) e1.innerHTML = ik.toFixed(1) + '<small>A</small>';
+  if (e2) e2.innerHTML = tk.toFixed(1) + '<small>℃</small>';
+  if (e3) e3.innerHTML = (dS >= 0 ? '+' : '') + dS + '<small>%</small>';
+}
+
+async function refreshHist(){
+  try{
+    const raw = await sh(BIN + ' hist');
+    if (!raw || raw.trim().charAt(0) !== '{') return;
+    const d = JSON.parse(raw);
+    drawChart(d.rows || []);
+  }catch(e){}
+}
+// ==================== CPU 各核温度 ====================
+// 按温度给每个核心上暖色：<45 绿、45~51 橙、>51 红
+function renderCpu(list){
+  for (let i = 0; i < 8; i++){
+    const el = document.getElementById('cpu' + i);
+    if (!el) continue;
+    const box = el.parentElement;
+    const v = list[i];
+    if (!v || v <= 0){
+      el.innerHTML = '--';
+      if (box) box.className = 'item';
+      continue;
+    }
+    const c = v / 1000;
+    el.innerHTML = c.toFixed(1) + '<small>℃</small>';
+    if (box){
+      box.className = 'item ' + (c >= 51 ? 't-hot' : c >= 45 ? 't-warm' : 't-cool');
+    }
+  }
+}
+
+// ==================== 充电温度墙 ====================
+// WALL 保存后端读到的真实状态，避免刷新时把用户正在拖的滑条盖掉
+let WALL = { on: 1, c: 51, curr: 0, batt: 0 };
+let WALL_DRAG = false;
+
+function renderWall(d){
+  if (typeof d.wall_on !== 'number') return;
+  WALL.on   = d.wall_on;
+  WALL.c    = (typeof d.wall_c === 'number' && d.wall_c > 0) ? d.wall_c / 1000 : 52.0;
+  WALL.curr = d.wall_curr || 0;
+  // 电池真实温度：优先 batt_ntc（batt_therm 独立 NTC，不受 fake_temp 影响）。
+  // 不能用 batt_drv —— battery/batt_temp 会被 fake_temp 改写成恒定 35℃。
+  WALL.batt = d.batt_ntc > 0 ? d.batt_ntc : (d.batt_real > 0 ? d.batt_real : 0);
+
+  const pill = document.getElementById('wallPill');
+  const tg   = document.getElementById('wallSwitch');
+  const rg   = document.getElementById('wallRange');
+  const val  = document.getElementById('wallVal');
+  const batt = document.getElementById('wallBatt');
+  const curr = document.getElementById('wallCurr');
+  const desc = document.getElementById('wallDesc');
+  const st   = document.getElementById('wallState');
+
+  if (pill){
+    pill.textContent = WALL.on ? '已开启' : '已关闭';
+    pill.style.color = WALL.on ? 'var(--green)' : 'var(--text2)';
+  }
+  if (tg) tg.className = 'switch' + (WALL.on ? ' on' : '');
+  if (rg && !WALL_DRAG) rg.value = WALL.c;
+  if (val) val.textContent = WALL.c.toFixed(1);
+
+  if (batt){
+    batt.innerHTML = WALL.batt > 0
+      ? (WALL.batt/1000).toFixed(1) + '<small>℃</small>'
+      : '--<small>℃</small>';
+  }
+  if (curr){
+    const ma = Math.round(WALL.curr / 1000);
+    curr.textContent = WALL.curr > 0 ? ma + ' mA' : '--';
+    curr.className = 'v ' + (WALL.curr >= 22000000 ? 'green'
+                            : WALL.curr >= 11000000 ? 'orange' : 'red');
+  }
+  if (desc){
+    desc.textContent = WALL.on ? ('电池到 ' + WALL.c + '℃ 就限制充电电流') : '温度墙已关闭，不干预充电';
+  }
+  if (st){
+    if (!WALL.on){
+      st.textContent = '已关闭，充电电流由系统决定';
+    } else if (WALL.batt > 0 && WALL.batt >= WALL.c * 1000){
+      st.textContent = '电池已到 ' + (WALL.batt/1000).toFixed(1)
+        + '℃，正在限流；回落会自动恢复';
+    } else {
+      st.textContent = '阈值以下全速充电，超过后按档位递减';
+    }
+  }
+}
+
+// 拖动过程只更新数字，不发命令
+async function toggleWall(){
+  const tg = document.getElementById('wallSwitch');
+  if (!tg) return;
+  // 以当前实际状态取反，不依赖 checkbox
+  const on = !WALL.on;
+  WALL.on = on ? 1 : 0;
+  tg.className = 'switch' + (on ? ' on' : '');
+  try{
+    await sh(BIN + ' wall ' + (on ? 'on' : 'off'));
+  }catch(e){ console.error(e); }
+  setTimeout(refresh, 400);
+}
+
+async function refresh(){
+  try{
+    const raw = await sh(BIN + ' dump');
+    if (!raw || raw.trim().charAt(0) !== '{') return;
+    const d = JSON.parse(raw);
+
+    // 功率 = 电池电压(V) × 电流(A)
+    const bv = Math.abs(d.bat_voltage) / 1e6;
+    const bi = Math.abs(d.bat_current) / 1e6;
+    const watt = (bv * bi).toFixed(1);
+
+    document.getElementById('power').textContent = watt;
+    document.getElementById('powerHint').textContent =
+      d.charging ? (d.status === 'Full' ? '已充满' : '正在充电') : '未充电';
+    document.getElementById('batV').innerHTML = bv.toFixed(2) + '<small>V</small>';
+    document.getElementById('batI').innerHTML = Math.round(Math.abs(d.bat_current)/1000) + '<small>mA</small>';
+
+    // 温度对比（单位 0.001℃，除以 1000）
+    const f = (v) => v > 0 ? (v/1000).toFixed(1) + '℃' : '--';
+    document.getElementById('cpuReal').textContent  = d.cpu_max > 0 ? (d.cpu_max/1000).toFixed(1) + '℃' : '--';
+    document.getElementById('gpuReal').textContent  = f(d.gpu_real);
+    document.getElementById('battReal').textContent = d.batt_ntc > 0
+      ? (d.batt_ntc/1000).toFixed(1) + '℃'
+      : f(d.batt_real);
+    // v1.7.x：双通道显示 —— 策略看到的值 vs 真实值
+    const pEl = document.getElementById('policyTemp');
+    if (pEl) pEl.innerHTML = (typeof d.batt_temp === 'number')
+      ? (d.batt_temp/10).toFixed(1) + '<small>℃</small>' : '--';
+    const vEl = document.getElementById('vtempVal');
+    if (vEl) vEl.innerHTML = (typeof d.vtemp === 'number' && d.vtemp > 0)
+      ? (d.vtemp/10).toFixed(1) + '<small>℃</small>' : '关闭';
+    document.getElementById('chgReal').textContent  = f(d.chg_real);
+
+    // CPU 各核温度（cpu_list 是每核最高温数组，单位 0.001℃）
+    renderCpu(d.cpu_list || []);
+    document.getElementById('cpuMax').textContent =
+      d.cpu_max > 0 ? (d.cpu_max/1000).toFixed(1) + '℃' : '--';
+
+    // 充电温度墙
+    renderWall(d);
+
+    // 电池
+    document.getElementById('cap').textContent = d.capacity;
+    document.getElementById('capBar').style.width = d.capacity + '%';
+    const sp = document.getElementById('statusPill');
+    sp.textContent = d.status === 'Charging' ? '充电中' : d.status === 'Full' ? '已满' : '放电中';
+
+    // 守护
+    const dp = document.getElementById('daemonPill');
+    dp.textContent = d.daemon_alive ? '运行中' : '已停止';
+    dp.style.color = d.daemon_alive ? 'var(--green)' : 'var(--red)';
+    document.getElementById('daemonDesc').textContent =
+      d.daemon_alive ? '每 5 秒检查充电状态' : '守护进程未运行';
+
+    // 状态舱
+    {
+      const dT = document.getElementById('dockTemp');
+      if (dT) dT.textContent = (typeof d.batt_ntc === 'number' && d.batt_ntc > 0)
+        ? (d.batt_ntc / 1000).toFixed(1) : '--';
+      const dP = document.getElementById('dockPower');
+      if (dP) dP.textContent = watt + 'W';
+      const dL = document.getElementById('dockLimit');
+      if (dL) dL.textContent = (typeof d.wall_curr === 'number' && d.wall_curr > 0)
+        ? (d.wall_curr / 1e6).toFixed(1) + 'A' : '--';
+      const dS = document.getElementById('dockSoc');
+      if (dS) dS.textContent = (typeof d.capacity === 'number' ? d.capacity : '--') + '%';
+    }
+
+    // 顶栏（温度伪装已移除：只反映守护与温度墙）
+    {
+      const dt = document.getElementById('dot');
+      if (dt) dt.className = 'dot ' + (d.daemon_alive ? 'on' : 'off');
+      const wcC = ((d.wall_c || 52000) / 1000).toFixed(1);
+      const pt = document.getElementById('pillText');
+      if (pt) pt.textContent = (d.daemon_alive ? (d.charging ? '充电中' : '待机') : '守护停止')
+                               + ' · 墙 ' + wcC + '℃';
+    }
+
+    // 充电曲线（节流 6 秒，避免和 3 秒刷新叠加刷屏）
+    if (Date.now() - CH_LAST > 6000){ CH_LAST = Date.now(); refreshHist(); }
+  }catch(e){
+    console.error(e);
+  }
+}
+
+async function loadLog(){
+  const box = document.getElementById('logBox');
+  try{
+    const raw = await sh(BIN + ' log 60');
+    if (!raw || !raw.trim()) { box.textContent = '(暂无日志)'; return; }
+    box.innerHTML = raw.trim().split('\n').map(l=>{
+      const hl = /启动|应用|恢复|变化/.test(l);
+      return `<div class="log-line${hl?' hl':''}">${l.replace(/</g,'&lt;')}</div>`;
+    }).join('');
+    box.scrollTop = box.scrollHeight;
+  }catch(e){ box.textContent = '日志加载失败'; }
+}
+
+async function act(cmd){
+  toast('正在清理…');
+  try{
+    await sh(BIN + ' ' + cmd);
+    await new Promise(r=>setTimeout(r, 900));
+    await refresh();
+    await loadLog();
+    toast('已清理历史挂载');
+  }catch(e){ toast('操作失败'); }
+}
+
+// ============ 初始化 ============
+// 未注入 ksu 时给出明确提示（浏览器直开、WebView 无注入等）
+function showNoKsuWarn(){
+  if (document.getElementById('ksuWarn')) return;
+  const warn = document.createElement('div');
+  warn.id = 'ksuWarn';
+  warn.style.cssText = 'position:fixed;left:12px;right:12px;bottom:64px;z-index:99;' +
+    'padding:12px 14px;border-radius:14px;font-size:13px;line-height:1.5;' +
+    'background:rgba(255,149,0,.16);color:#c26a00;' +
+    'border:1px solid rgba(255,149,0,.35);backdrop-filter:blur(12px)';
+  warn.innerHTML = '<b>未检测到 KernelSU 接口</b><br>' +
+    '请从 KernelSU / Magisk 管理器的模块页面打开本页面（不要用浏览器直接打开），' +
+    '否则无法执行 root 命令。';
+  document.body.appendChild(warn);
+  const dot = document.getElementById('dot');
+  if (dot) dot.className = 'dot off';
+  const pt = document.getElementById('pillText');
+  if (pt) pt.textContent = '无 KSU 接口';
+}
+if (!HAS_KSU) {
+  showNoKsuWarn();
+  console.warn('[webui] ksu not injected yet. typeof window.ksu =', typeof window.ksu);
+  // 注入可能迟到：12 秒内每 1.5 秒重试一次，拿到就自动接管并撤掉提示
+  let tries = 0;
+  const retry = setInterval(() => {
+    tries++;
+    if (getKsu()) {
+      clearInterval(retry);
+      HAS_KSU = true;
+      const w = document.getElementById('ksuWarn');
+      if (w) w.remove();
+      console.log('[webui] ksu injected late, retry#' + tries);
+      refresh(); loadLog();
+    } else if (tries >= 8) {
+      clearInterval(retry);
+    }
+  }, 1500);
+} else {
+  console.log('[webui] ksu ready');
+}
+
+refresh();
+loadLog();
+setInterval(refresh, 3000);
+setInterval(loadLog, 15000);
+
+</script>
+</body>
+</html>

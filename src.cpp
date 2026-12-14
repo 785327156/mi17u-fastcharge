@@ -1,0 +1,515 @@
+// ============================================================
+// temp_charge_boost v3.0 —— 干净重写版
+// 只做三件事：
+//   1) 充电温度墙：真实 NTC 分段控流（100/90/70/45/20%）
+//   2) 虚拟温控：只把策略注入点 fake_temp 报低 6℃（clamp 32~42），骗过系统 jeita-hot
+//   3) 充电提速：wired_ctrl_limit=0 / fake_pps_ptf=1 / wired_thermal_remove
+// 另外提供 dump / hist / status / wall / log / restore 命令
+// ============================================================
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cstdarg>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <dirent.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/file.h>
+#include <time.h>
+
+#define WORK        "/data/adb/temp_charge_boost"
+#define ZROOT       "/sys/devices/virtual/thermal"
+#define WALL_CONF   WORK "/wall.conf"
+#define HIST_CSV    WORK "/hist.csv"
+#define FIXED_WALL_C 52000   // 触发温度定死 52.0℃（不随配置文件/UI 变化）
+#define LOG_FILE    WORK "/run.log"
+#define PID_FILE    WORK "/daemon.pid"
+#define LOCK_FILE   WORK "/daemon.lock"
+
+static const char *N_FAKE  = "/sys/class/xm_power/fuelgauge/strategy_fg/fake_temp";
+static const char *N_CTRL  = "/sys/class/xm_power/charger/charger_thermal/wired_ctrl_limit";
+static const char *N_CURR  = "/sys/class/xm_power/charger/charger_thermal/wired_chg_curr";
+static const char *N_RM    = "/sys/class/xm_power/charger/charger_thermal/wired_thermal_remove";
+static const char *N_PPS   = "/sys/class/xm_power/charger/quick_charge/fake_pps_ptf";
+static const char *N_BTEMP = "/sys/class/power_supply/battery/temp";
+static const char *N_BSTAT = "/sys/class/power_supply/battery/status";
+static const char *N_BCAP  = "/sys/class/power_supply/battery/capacity";
+static const char *N_BVOLT = "/sys/class/power_supply/battery/voltage_now";
+static const char *N_BCURR = "/sys/class/power_supply/battery/current_now";
+static const char *N_UVOLT = "/sys/class/power_supply/usb/voltage_now";
+static const char *N_UCURR = "/sys/class/power_supply/usb/current_now";
+static const char *N_UON   = "/sys/class/power_supply/usb/online";
+
+static const int DEF_CAP   = 18400000;   // 默认电流上限 18.4A
+static const int MIN_CURR  = 3000000;    // 压流下限 3A
+static const int VT_OFFSET = 60;         // 虚拟温控：减 6℃（0.1℃ 单位）
+static const int VT_MIN    = 320;        // 虚拟下限 32.0℃
+static const int VT_MAX    = 420;        // 虚拟上限 42.0℃（系统 jeita-hot 约 45℃）
+static const int VT_GIVEUP = 57000;      // 真实 ≥57℃ 放弃虚拟温控
+
+static int g_cap_cfg = 0;
+static int g_ic_tier = 4;
+
+// ---------- 基础 ----------
+static long mono_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L; }
+
+static void logf(const char *fmt, ...) {
+    char buf[512];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    time_t t = time(nullptr);
+    struct tm tm; localtime_r(&t, &tm);
+    char ts[32]; strftime(ts, sizeof(ts), "%m-%d %H:%M:%S", &tm);
+    mkdir(WORK, 0755);
+    int fd = open(LOG_FILE, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        char line[600];
+        int n = snprintf(line, sizeof(line), "%s %s\n", ts, buf);
+        ssize_t w = write(fd, line, n); (void)w;
+        close(fd);
+    }
+}
+
+static bool read_int(const char *p, int *o) {
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char b[64]; ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    b[n] = 0; *o = atoi(b);
+    return true;
+}
+
+static bool write_int(const char *p, int v) {
+    int fd = open(p, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char b[32]; int n = snprintf(b, sizeof(b), "%d", v);
+    ssize_t w = write(fd, b, n);
+    close(fd);
+    return w == n;
+}
+
+static bool read_str(const char *p, std::string &o) {
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char b[128]; ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    b[n] = 0;
+    o = b;
+    while (!o.empty() && (o.back() == '\n' || o.back() == '\r')) o.pop_back();
+    return true;
+}
+
+static bool is_charging() {
+    int on = 0;
+    if (read_int(N_UON, &on) && on == 1) return true;
+    std::string st;
+    if (read_str(N_BSTAT, st)) return st == "Charging" || st == "Full";
+    return false;
+}
+
+// ---------- 温度墙配置 ----------
+static void load_wall_cfg(int *en, int *c, int *cap, int *ic) {
+    *en = 1; *c = FIXED_WALL_C; *cap = DEF_CAP; *ic = 4;
+    FILE *fp = fopen(WALL_CONF, "r");
+    if (!fp) return;
+    int e = 1, wc = 52000, f = 0, cp = 0, it = 4;
+    int n = fscanf(fp, "%d %d %d %d %d", &e, &wc, &f, &cp, &it);
+    fclose(fp);
+    if (n >= 1) *en = e;
+    // 阈值定死：忽略配置文件第 2 字段，只认 FIXED_WALL_C
+    (void)wc; *c = FIXED_WALL_C;
+    if (n >= 4 && cp >= 3000000 && cp <= 30000000) *cap = cp;
+    if (n >= 5 && it >= 1 && it <= 8) *ic = it;
+    g_cap_cfg = (n >= 4) ? cp : 0;
+    g_ic_tier = *ic;
+}
+
+// ---------- zone 扫描 ----------
+struct Zone { long num; std::string type; int temp; };
+static std::vector<Zone> scan_zones() {
+    std::vector<Zone> out;
+    DIR *d = opendir(ZROOT);
+    if (!d) return out;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
+        long num = atol(e->d_name + 12);
+        std::string base = std::string(ZROOT) + "/" + e->d_name;
+        std::string t;
+        if (!read_str((base + "/type").c_str(), t)) continue;
+        int v = 0;
+        if (!read_int((base + "/temp").c_str(), &v)) continue;
+        out.push_back({num, t, v});
+    }
+    closedir(d);
+    return out;
+}
+
+static int zone_temp_by_type(const std::vector<Zone> &zs, const char *type) {
+    for (auto &z : zs) if (z.type == type) return z.temp;
+    return 0;
+}
+
+static int batt_real_temp(const std::vector<Zone> &zs) {
+    // batt_therm 是独立电芯 NTC（本机 = thermal_zone86，44~53℃ 实测区间）
+    // 有效性校验：0 < x < 120℃，防止节点瞬时返回 0 / -273 时误判
+    int v = zone_temp_by_type(zs, "batt_therm");
+    if (v > 0 && v < 120000) return v;
+    int fb = 0;
+    if (read_int(N_BTEMP, &fb) && fb > 0) return fb * 10;   // 0.1 -> 0.001
+    return 0;
+}
+
+// ---------- 控制 ----------
+static int wall_last = -1;
+
+static void wall_tick() {
+    static long dbg0 = 0;
+    long t0 = mono_ms();
+    bool dbg_this = (t0 - dbg0 > 30000);
+    if (dbg_this) dbg0 = t0;
+
+    int en, wall_c, cap, ic;
+    load_wall_cfg(&en, &wall_c, &cap, &ic);
+
+    int wc = 0; read_int(N_CURR, &wc);
+
+    if (!en) {
+        if (wc != cap) { write_int(N_CURR, cap); logf("温度墙关闭，恢复上限 %.2fA", cap / 1e6); }
+        wall_last = -1;
+        int rm = -1;
+        if (read_int(N_RM, &rm) && rm != 1) write_int(N_RM, 1);
+        return;
+    }
+
+    auto zs = scan_zones();
+    int bt = batt_real_temp(zs);
+    if (dbg_this) logf("[diag] zones=%d bt=%d wc=%d cap=%d en=%d", (int)zs.size(), bt, wc, cap, en);
+    if (bt <= 0) return;
+
+    int pct;
+    // 回差 0.5℃：51.7℃ 边界实测 3 秒内切了 3 次（100↔90），加大到 0.5℃
+    if (bt < wall_c - 500)       pct = 100;
+    else if (bt < wall_c + 1700) pct = 90;
+    else if (bt < wall_c + 3700) pct = 70;
+    else if (bt < wall_c + 5700) pct = 45;
+    else                         pct = 20;
+
+
+    int want = cap / 100 * pct;
+    if (want < MIN_CURR) want = MIN_CURR;
+
+    int rm_want = (pct <= 60) ? 0 : 1;
+    int rm_cur = -1;
+    if (read_int(N_RM, &rm_cur) && rm_cur != rm_want) {
+        if (write_int(N_RM, rm_want))
+            logf("充电温度限流: %s", rm_want ? "解除" : "恢复");
+    }
+
+    if (pct >= 100) {
+        if (wc != cap) {
+            write_int(N_CURR, cap);
+            logf("温度墙: 电池 %.1f℃ < 阈值 %.1f℃，上限 %.2fA",
+                 bt / 1000.0, wall_c / 1000.0, cap / 1e6);
+        }
+        wall_last = -1;
+        return;
+    }
+
+    int dead = cap / 40;
+    if (wall_last < 0 || abs(wall_last - want) >= dead) {
+        write_int(N_CURR, want);
+        logf("温度墙: 电池 %.1f℃（阈值 %.1f℃，超出 %.1f℃）→ %d%% / %.2fA",
+             bt / 1000.0, wall_c / 1000.0, (bt - wall_c) / 1000.0, pct, want / 1e6);
+        wall_last = want;
+    }
+}
+
+static int g_vtemp = 0;
+
+static void vt_tick() {
+    int bt = batt_real_temp(scan_zones());
+    if (bt <= 0) return;
+    if (bt >= VT_GIVEUP) {
+        int cur = 0;
+        if (read_int(N_FAKE, &cur) && cur != -999) {
+            write_int(N_FAKE, -999);
+            logf("虚拟温控: 真实 %.1f℃ ≥ 57℃，交还系统真实温控", bt / 1000.0);
+        }
+        g_vtemp = -999;
+        return;
+    }
+    int ft = bt / 100 - VT_OFFSET;
+    if (ft < VT_MIN) ft = VT_MIN;
+    if (ft > VT_MAX) ft = VT_MAX;
+    int cur = 0;
+    if (read_int(N_FAKE, &cur) && cur != ft) {
+        if (write_int(N_FAKE, ft))
+            logf("虚拟温控: 真实 %.1f℃ -> 策略 %.1f℃", bt / 1000.0, ft / 10.0);
+    }
+    g_vtemp = ft;
+}
+
+static void charge_tick() {
+    int v = -1;
+    if (read_int(N_CTRL, &v) && v != 0) write_int(N_CTRL, 0);
+    if (read_int(N_PPS, &v) && v != 1) write_int(N_PPS, 1);
+}
+
+// ---------- 曲线 ----------
+static void hist_sample() {
+    int soc = 0, bi = 0, ps = 0;
+    read_int(N_BCAP, &soc);
+    read_int(N_BCURR, &bi);
+    read_int(N_BTEMP, &ps);
+    auto zs = scan_zones();
+    int ntc = batt_real_temp(zs);
+    if (ntc <= 0) ntc = ps * 10;
+    if (soc <= 0 && ntc <= 0) return;
+    int fd = open(HIST_CSV, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    char b[128];
+    int n = snprintf(b, sizeof(b), "%ld,%d,%d,%d,%d\n", (long)time(nullptr), soc, bi, ntc, ps);
+    ssize_t w = write(fd, b, n); (void)w;
+    close(fd);
+}
+
+static void hist_trim() {
+    static char lines[300][128];
+    int n = 0;
+    FILE *fp = fopen(HIST_CSV, "r");
+    if (!fp) return;
+    while (n < 300 && fgets(lines[n], sizeof(lines[n]), fp)) n++;
+    fclose(fp);
+    if (n < 240) return;
+    FILE *wp = fopen(HIST_CSV, "w");
+    if (!wp) return;
+    for (int i = n - 200; i < n; i++) fputs(lines[i], wp);
+    fclose(wp);
+}
+
+static void show_hist() {
+    FILE *fp = fopen(HIST_CSV, "r");
+    printf("{\"rows\":[");
+    int n = 0;
+    if (fp) {
+        char line[160];
+        while (fgets(line, sizeof(line), fp)) {
+            long ts = 0; int a = 0, b = 0, c = 0, d = 0;
+            if (sscanf(line, "%ld,%d,%d,%d,%d", &ts, &a, &b, &c, &d) != 5) continue;
+            if (n) printf(",");
+            printf("[%ld,%d,%d,%d,%d]", ts, a, b, c, d);
+            n++;
+        }
+        fclose(fp);
+    }
+    printf("],\"n\":%d}\n", n);
+}
+
+// ---------- dump ----------
+static void dump_json() {
+    auto zs = scan_zones();
+    int btemp = 0, cap = 0, bvolt = 0, bcurr = 0;
+    read_int(N_BTEMP, &btemp);
+    read_int(N_BCAP, &cap);
+    read_int(N_BVOLT, &bvolt);
+    read_int(N_BCURR, &bcurr);
+    int uvolt = 0, ucurr = 0;
+    read_int(N_UVOLT, &uvolt);
+    read_int(N_UCURR, &ucurr);
+    int ctrl = -1, pps = -1, fake = -999;
+    read_int(N_CTRL, &ctrl);
+    read_int(N_PPS, &pps);
+    read_int(N_FAKE, &fake);
+
+    std::vector<int> cpus;
+    for (auto &z : zs)
+        if ((z.type.rfind("cpu-", 0) == 0 || z.type.rfind("cpullc", 0) == 0)
+            && z.type.find("trip") == std::string::npos)     // 排除 cpu-hw-trip（阈值不是温度）
+            cpus.push_back(z.temp);
+    std::sort(cpus.begin(), cpus.end(), std::greater<int>());
+    int cpu_max = cpus.empty() ? 0 : cpus[0];
+
+    int gpu = 0, conn = 0, chg = 0, batt_drv = 0;
+    for (auto &z : zs) {
+        if (z.type.rfind("gpuss", 0) == 0 && z.temp > gpu) gpu = z.temp;
+        if (z.type == "conn_therm") conn = z.temp;
+        if (z.type == "charger_therm") chg = z.temp;
+        if (z.type == "batt_temp" || z.type == "battery") batt_drv = z.temp;
+    }
+    int ntc = zone_temp_by_type(zs, "batt_therm");
+    int bt = batt_real_temp(zs);
+
+    int wall_en, wall_c, wall_cap, wall_ic;
+    load_wall_cfg(&wall_en, &wall_c, &wall_cap, &wall_ic);
+    int wcur = 0; read_int(N_CURR, &wcur);
+
+    std::string st;
+    read_str(N_BSTAT, st);
+    bool chging = is_charging();
+    int pid = 0;
+    bool alive = false;
+    if (read_int(PID_FILE, &pid) && pid > 0) alive = (access(("/proc/" + std::to_string(pid)).c_str(), F_OK) == 0);
+
+    printf("{");
+    printf("\"batt_temp\":%d,", btemp);
+    printf("\"vtemp\":%d,", fake);
+    printf("\"real_batt_temp\":%d,", bt / 10);
+    printf("\"ctrl_limit\":%d,", ctrl < 0 ? 0 : ctrl);
+    printf("\"pps_ptf\":%d,", pps < 0 ? 0 : pps);
+    printf("\"usb_voltage\":%d,", uvolt);
+    printf("\"usb_current\":%d,", ucurr);
+    printf("\"bat_voltage\":%d,", bvolt);
+    printf("\"bat_current\":%d,", bcurr);
+    printf("\"capacity\":%d,", cap);
+    printf("\"status\":\"%s\",", st.c_str());
+    printf("\"charging\":%s,", chging ? "true" : "false");
+    printf("\"daemon_alive\":%s,", alive ? "true" : "false");
+    printf("\"cpu_list\":[");
+    for (size_t i = 0; i < cpus.size() && i < 8; i++) printf("%s%d", i ? "," : "", cpus[i]);
+    printf("],");
+    printf("\"cpu_max\":%d,", cpu_max);
+    printf("\"cpu_real\":%d,", cpus.empty() ? 0 : cpus[0]);
+    printf("\"cpu_therm_real\":%d,", cpu_max);
+    printf("\"gpu_real\":%d,", gpu);
+    printf("\"gpu_kgsl\":%d,", gpu);
+    printf("\"batt_real\":%d,", bt);
+    printf("\"batt_ps\":%d,", btemp);
+    printf("\"batt_drv\":%d,", batt_drv);
+    printf("\"batt_ntc\":%d,", ntc);
+    printf("\"chg_real\":%d,", chg);
+    printf("\"conn_real\":%d,", conn);
+    printf("\"wall_on\":%d,", wall_en);
+    printf("\"wall_c\":%d,", wall_c);
+    printf("\"wall_curr\":%d", wcur);
+    printf("}\n");
+}
+
+static void show_status() {
+    int v = 0;
+    const struct { const char *p; const char *n; } items[] = {
+        { N_BTEMP, "battery/temp " }, { N_FAKE, "fake_temp    " },
+        { N_CTRL,  "ctrl_limit   " }, { N_PPS,  "fake_pps_ptf " },
+        { N_CURR,  "wired_chg_curr" },
+    };
+    for (auto &it : items) {
+        v = 0;
+        if (read_int(it.p, &v)) printf("  %s = %d\n", it.n, v);
+        else                    printf("  %s = (读失败)\n", it.n);
+    }
+    int bt = batt_real_temp(scan_zones());
+    printf("  真实电池温度 = %.1f℃\n", bt / 1000.0);
+    printf("  充电中       = %s\n", is_charging() ? "是" : "否");
+}
+
+// ---------- 守护 ----------
+static void run_daemon() {
+    int lk = open(LOCK_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lk >= 0 && flock(lk, LOCK_EX | LOCK_NB) != 0) {
+        printf("already running\n");
+        return;
+    }
+    mkdir(WORK, 0755);
+    {
+        int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+        if (fd >= 0) { ssize_t w = write(fd, "-1000", 5); (void)w; close(fd); }
+    }
+    {
+        FILE *fp = fopen(PID_FILE, "w");
+        if (fp) { fprintf(fp, "%d\n", getpid()); fclose(fp); }
+    }
+    write_int(N_FAKE, -999);
+    logf("daemon 启动 pid=%d (v3.0)", getpid());
+
+    bool last_chg = false;
+    long last_hist = 0;
+    for (;;) {
+        bool chg = is_charging();
+        if (chg != last_chg) {
+            logf("充电状态变化: %s", chg ? "开始充电" : "停止充电");
+            last_chg = chg;
+        }
+        if (chg) {
+            charge_tick();
+            vt_tick();
+        } else {
+            int cur = 0;
+            if (read_int(N_FAKE, &cur) && cur != -999) {
+                write_int(N_FAKE, -999);
+                g_vtemp = -999;
+                logf("未充电：虚拟温控关闭，恢复真实温度上报");
+            }
+        }
+        wall_tick();
+
+        long m = mono_ms();
+        if (m - last_hist >= 10000L) { hist_sample(); hist_trim(); last_hist = m; }
+        sleep(chg ? 1 : 5);
+    }
+}
+
+// ---------- main ----------
+int main(int argc, char *argv[]) {
+    const char *cmd = argc > 1 ? argv[1] : "status";
+
+    if (!strcmp(cmd, "daemon")) { run_daemon(); return 0; }
+    if (!strcmp(cmd, "dump"))   { dump_json(); return 0; }
+    if (!strcmp(cmd, "hist"))   { show_hist(); return 0; }
+    if (!strcmp(cmd, "status")) { show_status(); return 0; }
+    if (!strcmp(cmd, "log")) {
+        int n = argc > 2 ? atoi(argv[2]) : 60;
+        FILE *fp = fopen(LOG_FILE, "r");
+        if (!fp) return 0;
+        static char lines[1000][256];
+        int c = 0;
+        while (c < 1000 && fgets(lines[c], sizeof(lines[c]), fp)) c++;
+        fclose(fp);
+        for (int i = (c > n ? c - n : 0); i < c; i++) fputs(lines[i], stdout);
+        return 0;
+    }
+    if (!strcmp(cmd, "wall")) {
+        int en, wc, cap, ic;
+        load_wall_cfg(&en, &wc, &cap, &ic);
+        const char *a = argc > 2 ? argv[2] : nullptr;
+        if (!a) {
+            printf("{\"wall_on\":%d,\"wall_c\":%d,\"curr\":0}\n", en, wc);
+            return 0;
+        }
+        if (!strcmp(a, "on"))  en = 1;
+        else if (!strcmp(a, "off")) en = 0;
+        else {
+            // 阈值已定死：数字参数一律拒绝（防止旧 UI 缓存把阈值改掉）
+            printf("{\"ok\":false,\"why\":\"fixed\",\"wall_c\":%d}\n", FIXED_WALL_C);
+            return 1;
+        }
+        mkdir(WORK, 0755);
+        FILE *fp = fopen(WALL_CONF, "w");
+        if (fp) { fprintf(fp, "%d %d 0 %d %d\n", en, wc, g_cap_cfg, g_ic_tier); fclose(fp); }
+        logf("温度墙: %s, 阈值 %.1f℃", en ? "开启" : "关闭", wc / 1000.0);
+        printf("{\"ok\":true,\"wall_on\":%d,\"wall_c\":%d}\n", en, wc);
+        return 0;
+    }
+    if (!strcmp(cmd, "restore")) {
+        int n = 0;
+        for (auto &z : scan_zones()) {
+            std::string tp = std::string(ZROOT) + "/thermal_zone" + std::to_string(z.num) + "/temp";
+            // 只卸非 sysfs 挂载：这里简化处理，直接尝试写回真实值不需要，跳过
+            (void)tp; n++;
+        }
+        write_int(N_FAKE, -999);
+        write_int(N_CTRL, 0);
+        write_int(N_PPS, 1);
+        write_int(N_CURR, DEF_CAP);
+        write_int(N_RM, 1);
+        printf("已恢复：虚拟温控关闭、限流解除、电流上限 %.2fA\n", DEF_CAP / 1e6);
+        return 0;
+    }
+    printf("用法: %s {daemon|dump|hist|status|wall [on|off|30-60]|log [行数]|restore}\n", argv[0]);
+    return 0;
+}

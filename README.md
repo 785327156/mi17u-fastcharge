@@ -1,0 +1,69 @@
+# temp_charge_boost v4.0
+
+Android（HyperOS / KernelSU）充电温度墙 + 虚拟温控模块，单文件 C++ 实现。
+
+## 功能
+
+| 模块 | 说明 |
+|---|---|
+| 充电温度墙 | 读独立 NTC（`batt_therm`，按 type 匹配不认编号），按真实温度分段控流：<阈值 100%、+1.7℃ 90%、+3.7℃ 70%、+5.7℃ 45%、更高 20%，回落过 0.5℃ 回差立即满额 |
+| 虚拟温控 | 充电时把 `fake_temp` 报低 6℃（clamp 32~42℃），避开系统 `mca_strategy` 在 45℃ 的 `jeita-hot` 硬降；真实 ≥57℃ 自动交还系统温控；不充电立即恢复真实值 |
+| 充电提速 | `wired_ctrl_limit=0` / `fake_pps_ptf=1` / `wired_thermal_remove` 自愈 |
+| 曲线采样 | 每 10 秒记录 SOC/电流/真实温度，保留 200 行，供 WebUI 画折线 |
+
+## 阈值（定死）
+
+触发温度固定 **52.0℃**（`FIXED_WALL_C = 52000`），配置文件与 UI 均不可改；可调的只有开关、电流上限与 IC 交还档位。
+
+## 构建
+
+```bash
+g++ -static -O2 -std=c++17 -o temp_charge_boost src.cpp
+strip temp_charge_boost
+```
+
+产物为 aarch64 静态二进制（约 866KB），直接放入模块 `bin/` 即可。
+
+## 安装
+
+```
+/data/adb/modules/temp_charge_boost/
+├── bin/temp_charge_boost
+├── webroot/index.html        ← KernelSU WebUI
+├── post-fs-data.sh           ← 开机清理历史挂载
+├── service.sh                ← late_start 启动 daemon
+├── watchdog.sh               ← 30 秒看护
+└── src/temp_charge_boost.cpp
+```
+
+`service.sh` 负责 `setsid bin/temp_charge_boost daemon`，`watchdog.sh` 每 30 秒核对 `daemon.pid` 的 cmdline，死了重新拉起。
+
+## 命令
+
+```
+temp_charge_boost daemon          # 常驻
+temp_charge_boost dump            # JSON（WebUI 用，27 字段）
+temp_charge_boost status          # 文本
+temp_charge_boost hist            # 曲线数据
+temp_charge_boost wall on|off     # 开关（阈值不可改）
+temp_charge_boost log [n]         # 日志
+temp_charge_boost restore         # 关闭虚拟温控、解除限流
+```
+
+## 配置
+
+`/data/adb/temp_charge_boost/wall.conf`
+
+```
+启用 阈值(忽略) 强制信任 电流上限(uA) IC交还档位
+1    52000      0        18400000      4
+```
+
+## WebUI
+
+深色科技感单页：状态舱（电池温度 / 功率 / 上限 / SOC）+ 实时功率 + 温度对比 + CPU 各核 + 3D 霓虹充电曲线（橙=真实温度、蓝=电流、绿虚线=SOC、红虚线=阈值、底部色带=限流档位）+ 温度墙 + 电池 + 守护 + 日志。
+
+## 说明
+
+- 温度源只认 `batt_therm`（独立电芯 NTC），`battery` / `batt_temp` 会被 `fake_temp` 改写，不参与控制
+- 历史版本里 `profile.conf` 的 `batt_zone` 编号可能失效（节点会迁移），一律按 type 查
