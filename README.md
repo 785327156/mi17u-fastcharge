@@ -1,6 +1,6 @@
-# temp_charge_boost v4.0
+# 小米17u快充 v4.0
 
-Android（HyperOS / KernelSU）充电温度墙 + 虚拟温控模块，单文件 C++ 实现。
+小米 17U（HyperOS / KernelSU）充电温度墙 + 虚拟温控模块，单文件 C++ 实现。
 
 ## 功能
 
@@ -27,7 +27,7 @@ strip temp_charge_boost
 ## 安装
 
 ```
-/data/adb/modules/temp_charge_boost/
+/data/adb/modules/mi17u_fastcharge/
 ├── bin/temp_charge_boost
 ├── webroot/index.html        ← KernelSU WebUI
 ├── post-fs-data.sh           ← 开机清理历史挂载
