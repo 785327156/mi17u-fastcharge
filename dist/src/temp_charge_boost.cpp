@@ -250,8 +250,20 @@ static void vt_tick() {
     if (ft > VT_MAX) ft = VT_MAX;
     int cur = 0;
     if (read_int(N_FAKE, &cur) && cur != ft) {
-        if (write_int(N_FAKE, ft))
-            logf("虚拟温控: 真实 %.1f℃ -> 策略 %.1f℃", bt / 1000.0, ft / 10.0);
+        if (write_int(N_FAKE, ft)) {
+            // 日志节流：变化 ≥0.5℃ 或距上次 ≥60 秒才记一行
+            // （写值仍然每次都执行，只是不刷屏；升温期原来每秒 1 行）
+            static int  last_ft = -9999;
+            static long last_ms = 0;
+            long now = mono_ms();
+            bool big = (last_ft < 0) || (ft > last_ft ? ft - last_ft : last_ft - ft) >= 5;
+            bool timeout = (now - last_ms) >= 60000L;
+            if (big || timeout) {
+                logf("虚拟温控: 真实 %.1f℃ -> 策略 %.1f℃", bt / 1000.0, ft / 10.0);
+                last_ft = ft;
+                last_ms = now;
+            }
+        }
     }
     g_vtemp = ft;
 }
@@ -425,7 +437,7 @@ static void run_daemon() {
         if (fp) { fprintf(fp, "%d\n", getpid()); fclose(fp); }
     }
     write_int(N_FAKE, -999);
-    logf("daemon 启动 pid=%d (v3.0)", getpid());
+    logf("daemon 启动 pid=%d (v4.0.2)", getpid());
 
     bool last_chg = false;
     long last_hist = 0;
