@@ -47,7 +47,7 @@ static const int DEF_CAP   = 18400000;   // 默认电流上限 18.4A
 static const int MIN_CURR  = 3000000;    // 压流下限 3A
 static const int VT_OFFSET = 60;         // 虚拟温控：减 6℃（0.1℃ 单位）
 static const int VT_MIN    = 320;        // 虚拟下限 32.0℃
-static const int VT_MAX    = 420;        // 虚拟上限 42.0℃（系统 jeita-hot 约 45℃）
+static const int VT_MAX    = 430;        // 虚拟上限 43.0℃（jeita-hot 约 45℃，留 2℃ 余量）
 static const int VT_GIVEUP = 57000;      // 真实 ≥57℃ 放弃虚拟温控
 
 static int g_cap_cfg = 0;
@@ -169,7 +169,35 @@ static int batt_real_temp(const std::vector<Zone> &zs) {
 // ---------- 控制 ----------
 static int wall_last = -1;
 
-static void wall_tick() {
+// ===== v4.1 智能层 =====
+// 1) 60 个 1 秒温度样本 → 斜率 → 预测 120 秒后温度，提前软着陆
+// 2) 自适应滞环：最近波动幅度 >1℃ 时把死区从 0.5℃ 加宽到 1.0℃
+// 3) SOC 联合：≤40% 放宽 1℃（散热余量大），≥80% 收紧 1℃（恒压段效率低）
+static int  s_bt[60]; static int s_bt_n = 0;
+static void smart_push(int bt) { s_bt[s_bt_n % 60] = bt; if (s_bt_n < 100000) s_bt_n++; }
+
+static int smart_slope() {            // 0.001℃/秒
+    if (s_bt_n < 20) return 0;
+    int span = (s_bt_n >= 60 ? 59 : s_bt_n - 1);
+    if (span <= 0) return 0;
+    int newest = s_bt[(s_bt_n - 1) % 60];
+    int oldest = s_bt[(s_bt_n - 1 - span) % 60];
+    return (newest - oldest) / span;
+}
+
+static int smart_swing() {            // 最近 60 个样本的峰谷差（0.001℃）
+    if (s_bt_n < 10) return 0;
+    int n = (s_bt_n >= 60 ? 60 : s_bt_n);
+    int lo = 1 << 30, hi = -(1 << 30);
+    for (int i = 0; i < n; i++) {
+        int v = s_bt[(s_bt_n - 1 - i) % 60];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    return hi - lo;
+}
+
+static void wall_tick(const std::vector<Zone> &zs) {
     static long dbg0 = 0;
     long t0 = mono_ms();
     bool dbg_this = (t0 - dbg0 > 30000);
@@ -188,27 +216,50 @@ static void wall_tick() {
         return;
     }
 
-    auto zs = scan_zones();
     int bt = batt_real_temp(zs);
     if (dbg_this) logf("[diag] zones=%d bt=%d wc=%d cap=%d en=%d", (int)zs.size(), bt, wc, cap, en);
     if (bt <= 0) return;
 
-    // 分档：带滞环状态机。实测单点比较在 51.5℃ 边界 3 秒切 5 次（100↔90）。
-    // 规则：降档必须真到阈值（bt >= wall_c），升档必须低于 阈值-0.5℃，中间带保持不动。
+    // ===== 智能分档 =====
+    smart_push(bt);
+    int slope = smart_slope();                     // 0.001℃/秒
+    int pred  = bt + slope * 120;                  // 预测 120 秒后
+    int swing = smart_swing();
+    int hys   = 500 + (swing > 1000 ? 500 : 0);    // 波动大→死区 1.0℃
+
+    int soc = 0; read_int(N_BCAP, &soc);
+    int wall_eff = wall_c;
+    if (soc > 0 && soc <= 40) wall_eff += 1000;    // 低电量：放宽 1℃
+    else if (soc >= 80)       wall_eff -= 1000;    // 高电量：收紧 1℃
+
     int raw_pct;
-    if (bt < wall_c)             raw_pct = 100;
-    else if (bt < wall_c + 1700) raw_pct = 90;
-    else if (bt < wall_c + 3700) raw_pct = 70;
-    else if (bt < wall_c + 5700) raw_pct = 45;
-    else                         raw_pct = 20;
+    if (bt < wall_eff)             raw_pct = 100;
+    else if (bt < wall_eff + 1700) raw_pct = 90;
+    else if (bt < wall_eff + 3700) raw_pct = 70;
+    else if (bt < wall_eff + 5700) raw_pct = 45;
+    else                           raw_pct = 20;
+
+    // 预测软着陆：还没到阈值，但按当前升温速率 120 秒内会到 → 提前降到 90%
+    if (raw_pct == 100 && slope > 0 && pred >= wall_eff - 300) raw_pct = 90;
 
     static int g_pct = 100;
     if (raw_pct < g_pct) {
-        if (bt >= wall_c) g_pct = raw_pct;              // 降档：到阈值才动
+        if (bt >= wall_eff || (slope > 0 && pred >= wall_eff)) g_pct = raw_pct;
     } else if (raw_pct > g_pct) {
-        if (bt <= wall_c - 500) g_pct = raw_pct;        // 升档：低于 阈值-0.5℃ 才动
+        if (bt <= wall_eff - hys) g_pct = raw_pct;
     }
     int pct = g_pct;
+
+    {
+        static long last_smart = 0;
+        long n = mono_ms();
+        if (n - last_smart >= 30000) {
+            last_smart = n;
+            logf("[smart] slope=%.2f℃/min pred=%.1f℃ swing=%.2f℃ wall_eff=%.1f soc=%d hys=%.2f pct=%d",
+                 slope * 60.0 / 1000.0, pred / 1000.0, swing / 1000.0,
+                 wall_eff / 1000.0, soc, hys / 1000.0, pct);
+        }
+    }
 
 
     int want = cap / 100 * pct;
@@ -224,8 +275,8 @@ static void wall_tick() {
     if (pct >= 100) {
         if (wc != cap) {
             write_int(N_CURR, cap);
-            logf("温度墙: 电池 %.1f℃ < 阈值 %.1f℃，上限 %.2fA",
-                 bt / 1000.0, wall_c / 1000.0, cap / 1e6);
+            logf("温度墙: 电池 %.1f℃ < 有效阈值 %.1f℃，上限 %.2fA",
+                 bt / 1000.0, wall_eff / 1000.0, cap / 1e6);
         }
         wall_last = -1;
         return;
@@ -234,16 +285,16 @@ static void wall_tick() {
     int dead = cap / 40;
     if (wall_last < 0 || abs(wall_last - want) >= dead) {
         write_int(N_CURR, want);
-        logf("温度墙: 电池 %.1f℃（阈值 %.1f℃，超出 %.1f℃）→ %d%% / %.2fA",
-             bt / 1000.0, wall_c / 1000.0, (bt - wall_c) / 1000.0, pct, want / 1e6);
+        logf("温度墙: 电池 %.1f℃（有效阈值 %.1f℃，超出 %.1f℃）→ %d%% / %.2fA",
+             bt / 1000.0, wall_eff / 1000.0, (bt - wall_eff) / 1000.0, pct, want / 1e6);
         wall_last = want;
     }
 }
 
 static int g_vtemp = 0;
 
-static void vt_tick() {
-    int bt = batt_real_temp(scan_zones());
+static void vt_tick(const std::vector<Zone> &zs) {
+    int bt = batt_real_temp(zs);
     if (bt <= 0) return;
     if (bt >= VT_GIVEUP) {
         int cur = 0;
@@ -456,9 +507,10 @@ static void run_daemon() {
             logf("充电状态变化: %s", chg ? "开始充电" : "停止充电");
             last_chg = chg;
         }
+        std::vector<Zone> zs = scan_zones();   // v4.1：每轮只扫一次，wall/vt 共用
         if (chg) {
             charge_tick();
-            vt_tick();
+            vt_tick(zs);
         } else {
             int cur = 0;
             if (read_int(N_FAKE, &cur) && cur != -999) {
@@ -467,7 +519,7 @@ static void run_daemon() {
                 logf("未充电：虚拟温控关闭，恢复真实温度上报");
             }
         }
-        wall_tick();
+        wall_tick(zs);
 
         long m = mono_ms();
         if (m - last_hist >= 10000L) { hist_sample(); hist_trim(); last_hist = m; }
