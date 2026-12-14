@@ -1,2 +1,5 @@
 temp_charge_boost
 *.o
+thermal.csv
+hist.csv
+*.csv
