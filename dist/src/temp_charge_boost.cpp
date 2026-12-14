@@ -24,6 +24,7 @@
 #define ZROOT       "/sys/devices/virtual/thermal"
 #define WALL_CONF   WORK "/wall.conf"
 #define HIST_CSV    WORK "/hist.csv"
+#define THERMAL_CSV WORK "/thermal.csv"
 #define FIXED_WALL_C 52000   // 触发温度定死 52.0℃（不随配置文件/UI 变化）
 #define LOG_FILE    WORK "/run.log"
 #define PID_FILE    WORK "/daemon.pid"
@@ -168,6 +169,7 @@ static int batt_real_temp(const std::vector<Zone> &zs) {
 
 // ---------- 控制 ----------
 static int wall_last = -1;
+static int g_pct_last = 100;   // v4.2：最近一次生效档位（供热响应采集）
 
 // ===== v4.1 智能层 =====
 // 1) 60 个 1 秒温度样本 → 斜率 → 预测 120 秒后温度，提前软着陆
@@ -249,6 +251,7 @@ static void wall_tick(const std::vector<Zone> &zs) {
         if (bt <= wall_eff - hys) g_pct = raw_pct;
     }
     int pct = g_pct;
+    g_pct_last = pct;
 
     {
         static long last_smart = 0;
@@ -350,6 +353,19 @@ static void hist_sample() {
     int n = snprintf(b, sizeof(b), "%ld,%d,%d,%d,%d\n", (long)time(nullptr), soc, bi, ntc, ps);
     ssize_t w = write(fd, b, n); (void)w;
     close(fd);
+
+    // 热响应采集（v4.2）：给后续"学习本机热特性"做标定用
+    // epoch,soc,ntc,fake,chg_curr,ibat,slope(0.001℃/s),pct
+    int chgc = 0;
+    read_int(N_CURR, &chgc);
+    int fd2 = open(THERMAL_CSV, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd2 >= 0) {
+        char b2[160];
+        int n2 = snprintf(b2, sizeof(b2), "%ld,%d,%d,%d,%d,%d,%d,%d\n",
+                          (long)time(nullptr), soc, ntc, ps, chgc, bi, smart_slope(), g_pct_last);
+        ssize_t w2 = write(fd2, b2, n2); (void)w2;
+        close(fd2);
+    }
 }
 
 static void hist_trim() {
@@ -459,6 +475,8 @@ static void dump_json() {
     printf("\"conn_real\":%d,", conn);
     printf("\"wall_on\":%d,", wall_en);
     printf("\"wall_c\":%d,", wall_c);
+    printf("\"slope\":%d,", smart_slope());
+    printf("\"pct\":%d,", g_pct_last);
     printf("\"wall_curr\":%d", wcur);
     printf("}\n");
 }
@@ -566,6 +584,28 @@ int main(int argc, char *argv[]) {
         if (fp) { fprintf(fp, "%d %d 0 %d %d\n", en, wc, g_cap_cfg, g_ic_tier); fclose(fp); }
         logf("温度墙: %s, 阈值 %.1f℃", en ? "开启" : "关闭", wc / 1000.0);
         printf("{\"ok\":true,\"wall_on\":%d,\"wall_c\":%d}\n", en, wc);
+        return 0;
+    }
+    if (!strcmp(cmd, "thermal")) {
+        // 导出最近 N 条热响应样本（默认 200）
+        int lim = argc > 2 ? atoi(argv[2]) : 200;
+        FILE *fp = fopen(THERMAL_CSV, "r");
+        printf("{\"rows\":[");
+        int n = 0;
+        if (fp) {
+            static char lines[2000][160];
+            int c = 0;
+            while (c < 2000 && fgets(lines[c], sizeof(lines[c]), fp)) c++;
+            fclose(fp);
+            for (int i = (c > lim ? c - lim : 0); i < c; i++) {
+                long ts = 0; int a = 0, b = 0, cc = 0, d = 0, e = 0, f2 = 0, g2 = 0;
+                if (sscanf(lines[i], "%ld,%d,%d,%d,%d,%d,%d,%d", &ts, &a, &b, &cc, &d, &e, &f2, &g2) != 8) continue;
+                if (n) printf(",");
+                printf("[%ld,%d,%d,%d,%d,%d,%d,%d]", ts, a, b, cc, d, e, f2, g2);
+                n++;
+            }
+        }
+        printf("],\"n\":%d}\n", n);
         return 0;
     }
     if (!strcmp(cmd, "restore")) {
