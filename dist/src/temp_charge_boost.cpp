@@ -193,13 +193,22 @@ static void wall_tick() {
     if (dbg_this) logf("[diag] zones=%d bt=%d wc=%d cap=%d en=%d", (int)zs.size(), bt, wc, cap, en);
     if (bt <= 0) return;
 
-    int pct;
-    // 回差 0.5℃：51.7℃ 边界实测 3 秒内切了 3 次（100↔90），加大到 0.5℃
-    if (bt < wall_c - 500)       pct = 100;
-    else if (bt < wall_c + 1700) pct = 90;
-    else if (bt < wall_c + 3700) pct = 70;
-    else if (bt < wall_c + 5700) pct = 45;
-    else                         pct = 20;
+    // 分档：带滞环状态机。实测单点比较在 51.5℃ 边界 3 秒切 5 次（100↔90）。
+    // 规则：降档必须真到阈值（bt >= wall_c），升档必须低于 阈值-0.5℃，中间带保持不动。
+    int raw_pct;
+    if (bt < wall_c)             raw_pct = 100;
+    else if (bt < wall_c + 1700) raw_pct = 90;
+    else if (bt < wall_c + 3700) raw_pct = 70;
+    else if (bt < wall_c + 5700) raw_pct = 45;
+    else                         raw_pct = 20;
+
+    static int g_pct = 100;
+    if (raw_pct < g_pct) {
+        if (bt >= wall_c) g_pct = raw_pct;              // 降档：到阈值才动
+    } else if (raw_pct > g_pct) {
+        if (bt <= wall_c - 500) g_pct = raw_pct;        // 升档：低于 阈值-0.5℃ 才动
+    }
+    int pct = g_pct;
 
 
     int want = cap / 100 * pct;
@@ -437,7 +446,7 @@ static void run_daemon() {
         if (fp) { fprintf(fp, "%d\n", getpid()); fclose(fp); }
     }
     write_int(N_FAKE, -999);
-    logf("daemon 启动 pid=%d (v4.0.2)", getpid());
+    logf("daemon 启动 pid=%d (v4.0.3)", getpid());
 
     bool last_chg = false;
     long last_hist = 0;
