@@ -25,6 +25,7 @@
 #define WALL_CONF   WORK "/wall.conf"
 #define HIST_CSV    WORK "/hist.csv"
 #define THERMAL_CSV WORK "/thermal.csv"
+#define ENV_CONF    WORK "/env_temp.conf"   // 充电启动温度（环境代理，季节补偿用）
 #define FIXED_WALL_C 52000   // 触发温度定死 52.0℃（不随配置文件/UI 变化）
 #define LOG_FILE    WORK "/run.log"
 #define PID_FILE    WORK "/daemon.pid"
@@ -234,6 +235,32 @@ static void wall_tick(const std::vector<Zone> &zs) {
     if (soc > 0 && soc <= 40) wall_eff += 1000;    // 低电量：放宽 1℃
     else if (soc >= 80)       wall_eff -= 1000;    // 高电量：收紧 1℃
 
+    // ===== v4.3 SOC 感知上限（19 小时热标定）+ 季节补偿 =====
+    // 标定数据来自冬季（环境 19~20℃）；夏天同电流下电池整体更热，
+    // 因此用"充电启动温度"做环境代理：每比 22℃ 高 1℃，上限降 2%（系数夹在 0.78~1.0）。
+    // <40%：不裁剪（适配器实际只给 10~11A） / 40~59%：9.0A / 60~79%：7.0A / ≥80%：不裁剪
+    int soc_cap = 0;
+    if (soc >= 40 && soc < 60)      soc_cap = 12000000;
+    else if (soc >= 60 && soc < 80) soc_cap = 9000000;
+    if (soc_cap > 0) {
+        int env = 22000;
+        FILE *ef = fopen(ENV_CONF, "r");
+        if (ef) { if (fscanf(ef, "%d", &env) != 1) env = 22000; fclose(ef); }
+        double k = 1.0 - (env / 1000.0 - 22.0) * 0.015;
+        if (k > 1.0)  k = 1.0;
+        if (k < 0.85) k = 0.85;
+        int scaled = (int)(soc_cap * k);
+        if (scaled < MIN_CURR) scaled = MIN_CURR;
+        soc_cap = scaled;
+        static long last_env = 0;
+        long ne = mono_ms();
+        if (ne - last_env >= 120000) {
+            last_env = ne;
+            logf("[env] 启动温度 %.1f℃ → 季节系数 %.2f → SOC 段上限 %.2fA",
+                 env / 1000.0, k, soc_cap / 1e6);
+        }
+    }
+
     int raw_pct;
     if (bt < wall_eff)             raw_pct = 100;
     else if (bt < wall_eff + 1700) raw_pct = 90;
@@ -266,6 +293,7 @@ static void wall_tick(const std::vector<Zone> &zs) {
 
 
     int want = cap / 100 * pct;
+    if (soc_cap > 0 && want > soc_cap) want = soc_cap;   // 与 SOC 段上限取较小值
     if (want < MIN_CURR) want = MIN_CURR;
 
     int rm_want = (pct <= 60) ? 0 : 1;
@@ -276,10 +304,15 @@ static void wall_tick(const std::vector<Zone> &zs) {
     }
 
     if (pct >= 100) {
-        if (wc != cap) {
-            write_int(N_CURR, cap);
-            logf("温度墙: 电池 %.1f℃ < 有效阈值 %.1f℃，上限 %.2fA",
-                 bt / 1000.0, wall_eff / 1000.0, cap / 1e6);
+        int tgt = cap;
+        if (soc_cap > 0 && tgt > soc_cap) tgt = soc_cap;
+        if (wc != tgt) {
+            write_int(N_CURR, tgt);
+            if (tgt < cap)
+                logf("温度墙: 电池 %.1f℃ 未到阈值，SOC %d%% 段上限 %.2fA", bt / 1000.0, soc, tgt / 1e6);
+            else
+                logf("温度墙: 电池 %.1f℃ < 有效阈值 %.1f℃，上限 %.2fA",
+                     bt / 1000.0, wall_eff / 1000.0, tgt / 1e6);
         }
         wall_last = -1;
         return;
@@ -524,6 +557,26 @@ static void run_daemon() {
         if (chg != last_chg) {
             logf("充电状态变化: %s", chg ? "开始充电" : "停止充电");
             last_chg = chg;
+            // v4.3-fix：环境代理只在"未充电"时更新（充电中读的是电池自身发热温度，
+            // 拿它当环境会把系数打到下限 0.78，无谓压掉 22% 电流）
+            if (!chg) {
+                static long last_env_scan = 0;
+                long ne = mono_ms();
+                if (ne - last_env_scan >= 600000L) {
+                    last_env_scan = ne;
+                    int t = batt_real_temp(scan_zones());
+                    if (t > 0) {
+                        int old = 45000;
+                        FILE *ef = fopen(ENV_CONF, "r");
+                        if (ef) { if (fscanf(ef, "%d", &old) != 1) old = 45000; fclose(ef); }
+                        if (t < old) {
+                            FILE *w = fopen(ENV_CONF, "w");
+                            if (w) { fprintf(w, "%d\n", t); fclose(w); }
+                            logf("[env] 环境代理更新 %.1f℃（未充电最低值）", t / 1000.0);
+                        }
+                    }
+                }
+            }
         }
         std::vector<Zone> zs = scan_zones();   // v4.1：每轮只扫一次，wall/vt 共用
         if (chg) {
