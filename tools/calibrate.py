@@ -27,7 +27,9 @@ def main():
     a = ap.parse_args()
 
     rows = load(a.csv)
-    print(f"样本数: {len(rows)}")
+    # 只保留「充电中、|I|≥2A、温度 30~60℃」的样本，排除放电与瞬态
+    rows = [r for r in rows if r[5] < 0 and abs(r[5]) / 1e6 >= 2.0 and 30000 <= r[2] <= 60000]
+    print(f"可用样本: {len(rows)}（已过滤：充电中 / |I|≥2A / 30~60℃）")
     if not rows:
         return
 
@@ -47,10 +49,14 @@ def main():
         t_avg = statistics.mean(x[0] for x in v)
         s_avg = statistics.mean(x[2] for x in v)
         # 温升为正才反推；负值说明在降温，给"可加档"
-        if s_avg > 0.05:
+        if abs(s_avg) < 0.1:
+            suggest = i_avg                    # 已接近热平衡，就是稳态电流
+        elif s_avg > 0:
             suggest = i_avg * (a.allow / s_avg) ** 0.5
         else:
-            suggest = i_avg * 1.15
+            suggest = i_avg * 1.15             # 还在降温，可试探加流
+        if suggest > 22:
+            suggest = 22.0                     # 硬件上限保护
         print(f"{soc:>6}-{soc+a.soc_step-1:<2} {cap:>6} {len(v):>4} {i_avg:>6.2f} {t_avg:>7.1f} {s_avg:>+10.2f} {suggest:>6.2f}")
 
     print("\n说明：")
