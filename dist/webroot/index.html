@@ -947,7 +947,7 @@ async function refresh(){
       const wcC = ((d.wall_c || 52000) / 1000).toFixed(1);
       const pt = document.getElementById('pillText');
       if (pt) pt.textContent = (d.daemon_alive ? (d.charging ? '充电中' : '待机') : '守护停止')
-                               + ' · 墙 ' + wcC + '℃';
+                               + ' · 墙 ' + wcC + '℃' + (d.turbo ? ' · 极速' : '');
     }
 
     // 温升速率（dump.slope 单位 0.001℃/s）

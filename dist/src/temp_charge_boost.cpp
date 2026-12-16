@@ -25,7 +25,8 @@
 #define WALL_CONF   WORK "/wall.conf"
 #define HIST_CSV    WORK "/hist.csv"
 #define THERMAL_CSV WORK "/thermal.csv"
-#define ENV_CONF    WORK "/env_temp.conf"   // 充电启动温度（环境代理，季节补偿用）
+#define ENV_CONF    WORK "/env_temp.conf"
+#define TURBO_CONF  WORK "/turbo.conf"   // 1 = 极速模式：模块完全让路（55℃ 兜底）   // 充电启动温度（环境代理，季节补偿用）
 #define FIXED_WALL_C 52000   // 触发温度定死 52.0℃（不随配置文件/UI 变化）
 #define LOG_FILE    WORK "/run.log"
 #define PID_FILE    WORK "/daemon.pid"
@@ -200,6 +201,8 @@ static int smart_swing() {            // 最近 60 个样本的峰谷差（0.001
     return hi - lo;
 }
 
+static bool turbo_on();   // 定义在 wall_tick 之后
+
 static void wall_tick(const std::vector<Zone> &zs) {
     static long dbg0 = 0;
     long t0 = mono_ms();
@@ -242,6 +245,13 @@ static void wall_tick(const std::vector<Zone> &zs) {
     int soc_cap = 0;
     if (soc >= 40 && soc < 60)      soc_cap = 12000000;
     else if (soc >= 60 && soc < 80) soc_cap = 9000000;
+
+    // v4.4 极速模式：模块完全让路——阈值抬到 55℃、SOC 段上限取消
+    // 目的：把"最少时间充满"路径上的模块侧约束清零，只留 55℃ 安全兜底
+    if (turbo_on()) {
+        wall_eff = 55000;
+        soc_cap = 0;
+    }
     if (soc_cap > 0) {
         int env = 22000;
         FILE *ef = fopen(ENV_CONF, "r");
@@ -325,6 +335,15 @@ static void wall_tick(const std::vector<Zone> &zs) {
              bt / 1000.0, wall_eff / 1000.0, (bt - wall_eff) / 1000.0, pct, want / 1e6);
         wall_last = want;
     }
+}
+
+static bool turbo_on() {
+    FILE *fp = fopen(TURBO_CONF, "r");
+    if (!fp) return false;
+    int v = 0;
+    if (fscanf(fp, "%d", &v) != 1) v = 0;
+    fclose(fp);
+    return v == 1;
 }
 
 static int g_vtemp = 0;
@@ -510,6 +529,7 @@ static void dump_json() {
     printf("\"wall_c\":%d,", wall_c);
     printf("\"slope\":%d,", smart_slope());
     printf("\"pct\":%d,", g_pct_last);
+    printf("\"turbo\":%d,", turbo_on() ? 1 : 0);
     printf("\"wall_curr\":%d", wcur);
     printf("}\n");
 }
