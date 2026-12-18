@@ -12,6 +12,8 @@
 #include <cstdarg>
 #include <string>
 #include <vector>
+#include <map>
+#include <sys/mount.h>
 #include <algorithm>
 #include <dirent.h>
 #include <unistd.h>
@@ -26,7 +28,8 @@
 #define HIST_CSV    WORK "/hist.csv"
 #define THERMAL_CSV WORK "/thermal.csv"
 #define ENV_CONF    WORK "/env_temp.conf"
-#define TURBO_CONF  WORK "/turbo.conf"   // 1 = 极速模式：模块完全让路（55℃ 兜底）   // 充电启动温度（环境代理，季节补偿用）
+#define TURBO_CONF  WORK "/turbo.conf"
+#define MASK_CONF   WORK "/mask.conf"    // 1 = 伪装电池类传感器读数   // 1 = 极速模式：模块完全让路（55℃ 兜底）   // 充电启动温度（环境代理，季节补偿用）
 #define FIXED_WALL_C 52000   // 触发温度定死 52.0℃（不随配置文件/UI 变化）
 #define LOG_FILE    WORK "/run.log"
 #define PID_FILE    WORK "/daemon.pid"
@@ -203,6 +206,158 @@ static int smart_swing() {            // 最近 60 个样本的峰谷差（0.001
 
 static bool turbo_on();   // 定义在 wall_tick 之后
 
+// ===== v4.5 电池传感器伪装 =====
+// 只改「电池类」节点的读数（batt_therm / batt_temp / battery / conn_therm），
+// CPU/GPU/射频等一律保持真实。控制侧仍走持久 fd 读真值，不受伪装影响。
+static bool mask_on() {
+    FILE *fp = fopen(MASK_CONF, "r");
+    if (!fp) return false;
+    int v = 0;
+    if (fscanf(fp, "%d", &v) != 1) v = 0;
+    fclose(fp);
+    return v == 1;
+}
+
+static bool batt_class(const std::string &t) {
+    return t == "batt_therm" || t == "batt_temp" || t == "battery" || t == "conn_therm";
+}
+
+static std::map<long, int> g_bfd;      // zone -> 真实值只读 fd（挂载前打开）
+
+static std::string mask_path(long z) {
+    char p[256];
+    snprintf(p, sizeof(p), "%s/fake_batt_%ld", WORK, z);
+    return std::string(p);
+}
+
+static int apply_batt_mask() {
+    if (!mask_on()) return 0;
+    mkdir(WORK, 0755);
+    DIR *d = opendir(ZROOT);
+    if (!d) return 0;
+    int ok = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
+        long z = atol(e->d_name + 12);
+        std::string base = std::string(ZROOT) + "/" + e->d_name;
+        std::string type;
+        if (!read_str((base + "/type").c_str(), type)) continue;
+        if (!batt_class(type)) continue;
+        std::string tgt = base + "/temp";
+        int v = 0;
+        if (!read_int(tgt.c_str(), &v) || v <= 0 || v > 120000) continue;
+
+        // 挂载前先拿持久 fd（挂载不影响已打开的 inode）
+        if (!g_bfd.count(z)) {
+            int fd = open(tgt.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) g_bfd[z] = fd;
+        }
+        int ft = v / 100 - 60;
+        if (ft < 320) ft = 320;
+        if (ft > 430) ft = 430;
+        std::string fp = mask_path(z);
+        int wf = open(fp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (wf < 0) continue;
+        char b[16];
+        int n = snprintf(b, sizeof(b), "%d\n", ft);
+        ssize_t wr = write(wf, b, n); (void)wr;
+        close(wf);
+        umount2(tgt.c_str(), MNT_DETACH);
+        if (mount(fp.c_str(), tgt.c_str(), nullptr, MS_BIND, nullptr) == 0) ok++;
+    }
+    closedir(d);
+    logf("[mask] 电池传感器伪装: %d 个节点", ok);
+    return ok;
+}
+
+// 每轮把伪装值跟着真实温度更新（pwrite 固定 6 字节，无截断空窗）
+static void mask_tick() {
+    if (g_bfd.empty()) return;
+    // ① 先把 batt_therm 真值落盘（独立于下面的写 fake 循环）
+    {
+        int rb = 0;
+        for (auto &kv : g_bfd) {
+            std::string bp = std::string(ZROOT) + "/thermal_zone" + std::to_string(kv.first) + "/type";
+            std::string tp;
+            if (!read_str(bp.c_str(), tp) || tp != "batt_therm") continue;
+            char b[32];
+            ssize_t n = pread(kv.second, b, sizeof(b) - 1, 0);
+            if (n <= 0) continue;
+            b[n] = 0;
+            int v = atoi(b);
+            if (v > 0 && v < 120000) rb = v;
+        }
+        if (rb > 0) {
+            FILE *fp = fopen(WORK "/real_batt.tmp", "w");
+            if (fp) { fprintf(fp, "%d\n", rb); fclose(fp); }
+        }
+    }
+    for (auto &kv : g_bfd) {
+        char b[32];
+        ssize_t n = pread(kv.second, b, sizeof(b) - 1, 0);
+        if (n <= 0) continue;
+        b[n] = 0;
+        int v = atoi(b);
+        if (v <= 0 || v > 120000) continue;
+        int ft = v / 100 - 60;
+        if (ft < 320) ft = 320;
+        if (ft > 430) ft = 430;
+        char buf[16];
+        int len = snprintf(buf, sizeof(buf), "%d\n", ft);
+        if (len != 6) continue;
+        int wf = open(mask_path(kv.first).c_str(), O_WRONLY | O_CLOEXEC);
+        if (wf < 0) continue;
+        ssize_t wr = pwrite(wf, buf, len, 0); (void)wr;
+        close(wf);
+    }
+    {
+        FILE *fp = fopen(WORK "/mask_nodes.tmp", "w");
+        if (fp) { fprintf(fp, "%d\n", (int)g_bfd.size()); fclose(fp); }
+    }
+}
+
+static void mask_off() {
+    // 按节点路径卸载（不依赖 g_bfd：重启后 g_bfd 是空的，但旧挂载可能还在）
+    int n = 0;
+    DIR *d = opendir(ZROOT);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
+            std::string base = std::string(ZROOT) + "/" + e->d_name;
+            std::string type;
+            if (!read_str((base + "/type").c_str(), type)) continue;
+            if (!batt_class(type)) continue;
+            std::string tgt = base + "/temp";
+            if (umount2(tgt.c_str(), MNT_DETACH) == 0) n++;
+        }
+        closedir(d);
+    }
+    for (auto &kv : g_bfd) if (kv.second >= 0) close(kv.second);
+    g_bfd.clear();
+    if (n > 0) logf("[mask] 卸载旧伪装 %d 个节点", n);
+}
+
+// 控制用：优先走持久 fd（伪装后仍读真值），否则直接读节点
+static int batt_real_temp_ctrl(const std::vector<Zone> &zs) {
+    for (auto &kv : g_bfd) {
+        char b[32];
+        ssize_t n = pread(kv.second, b, sizeof(b) - 1, 0);
+        if (n <= 0) continue;
+        b[n] = 0;
+        int v = atoi(b);
+        if (v > 0 && v < 120000 &&
+            zone_temp_by_type(zs, "batt_therm") > 0) {
+            // 只有 batt_therm 的 fd 才作为控制源
+            std::string type;
+            std::string bp = std::string(ZROOT) + "/thermal_zone" + std::to_string(kv.first) + "/type";
+            if (read_str(bp.c_str(), type) && type == "batt_therm") return v;
+        }
+    }
+    return batt_real_temp(zs);
+}
+
 static void wall_tick(const std::vector<Zone> &zs) {
     static long dbg0 = 0;
     long t0 = mono_ms();
@@ -222,7 +377,7 @@ static void wall_tick(const std::vector<Zone> &zs) {
         return;
     }
 
-    int bt = batt_real_temp(zs);
+    int bt = batt_real_temp_ctrl(zs);
     if (dbg_this) logf("[diag] zones=%d bt=%d wc=%d cap=%d en=%d", (int)zs.size(), bt, wc, cap, en);
     if (bt <= 0) return;
 
@@ -349,7 +504,7 @@ static bool turbo_on() {
 static int g_vtemp = 0;
 
 static void vt_tick(const std::vector<Zone> &zs) {
-    int bt = batt_real_temp(zs);
+    int bt = batt_real_temp_ctrl(zs);
     if (bt <= 0) return;
     if (bt >= VT_GIVEUP) {
         int cur = 0;
@@ -485,6 +640,13 @@ static void dump_json() {
     }
     int ntc = zone_temp_by_type(zs, "batt_therm");
     int bt = batt_real_temp(zs);
+    // v4.5：电池节点被伪装后，dump（独立进程）读节点拿到的是假值，
+    // 这里优先读 daemon 落盘的真实值
+    int mmask = mask_on() ? 1 : 0;
+    if (mmask) {
+        int rv = 0;
+        if (read_int(WORK "/real_batt.tmp", &rv) && rv > 0) { bt = rv; ntc = rv; }
+    }
 
     int wall_en, wall_c, wall_cap, wall_ic;
     load_wall_cfg(&wall_en, &wall_c, &wall_cap, &wall_ic);
@@ -530,6 +692,13 @@ static void dump_json() {
     printf("\"slope\":%d,", smart_slope());
     printf("\"pct\":%d,", g_pct_last);
     printf("\"turbo\":%d,", turbo_on() ? 1 : 0);
+    printf("\"mask\":%d,", mask_on() ? 1 : 0);
+    {
+        int mn = 0;
+        if (read_int(WORK "/mask_nodes.tmp", &mn) && mn > 0) { /* 用落盘值 */ }
+        else mn = (int)g_bfd.size();
+        printf("\"mask_nodes\":%d,", mn);
+    }
     printf("\"wall_curr\":%d", wcur);
     printf("}\n");
 }
@@ -568,7 +737,9 @@ static void run_daemon() {
         if (fp) { fprintf(fp, "%d\n", getpid()); fclose(fp); }
     }
     write_int(N_FAKE, -999);
-    logf("daemon 启动 pid=%d (v4.0.3)", getpid());
+    mask_off();                 // 先卸干净上一次残留的伪装挂载（否则 fd 会打开假 inode）
+    apply_batt_mask();          // v4.5：电池传感器伪装（mask.conf=1 时）
+    logf("daemon 启动 pid=%d (v4.5.0)", getpid());
 
     bool last_chg = false;
     long last_hist = 0;
@@ -610,6 +781,7 @@ static void run_daemon() {
                 logf("未充电：虚拟温控关闭，恢复真实温度上报");
             }
         }
+        mask_tick();            // v4.5：伪装值跟随真实温度
         wall_tick(zs);
 
         long m = mono_ms();
@@ -688,6 +860,7 @@ int main(int argc, char *argv[]) {
             // 只卸非 sysfs 挂载：这里简化处理，直接尝试写回真实值不需要，跳过
             (void)tp; n++;
         }
+        mask_off();
         write_int(N_FAKE, -999);
         write_int(N_CTRL, 0);
         write_int(N_PPS, 1);
